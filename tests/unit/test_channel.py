@@ -1,0 +1,60 @@
+import asyncio
+
+import pytest
+from aiohttp import web
+
+from mhg.channel import ChannelService
+from mhg.lifecycle import Lifecycle
+from mhg.machines.base import MachineStatus
+from mhg.machines.fake import FakeDriver
+from mhg.registry import Registry, State
+from mhg.relay import RelayHub
+from mhg.transcripts import Transcripts
+
+
+@pytest.fixture
+async def env(aiohttp_client, agent_configs):
+    registry = Registry(agent_configs)
+    driver = FakeDriver({"agent-a": MachineStatus.SUSPENDED, "agent-b": MachineStatus.SUSPENDED})
+    lifecycle = Lifecycle(registry, driver, wake_timeout_s=5)
+    await lifecycle.sync_from_machines()
+    transcripts = Transcripts()
+    relay = RelayHub(registry, lifecycle, transcripts, secret_for=lambda _: None)
+    channel = ChannelService(registry, relay, transcripts)
+    app = web.Application()
+    channel.add_routes(app)
+    return registry, driver, await aiohttp_client(app)
+
+
+async def test_owner_message_is_buffered_and_wakes_only_its_agent(env):
+    registry, driver, client = env
+    resp = await client.post("/api/channel/messages",
+                             json={"bot_id": "bot-a", "user_id": "alice", "text": "salut"})
+    assert resp.status == 202
+    await asyncio.sleep(0.05)  # let the wake task run
+    agent = registry.get("agent-a")
+    assert agent.buffer[0].event["text"] == "salut"
+    assert agent.buffer[0].event["source"] == {
+        "platform": "telegram", "chat_id": "alice", "chat_type": "dm",
+        "user_id": "alice", "user_name": "alice", "message_id": agent.buffer[0].event["message_id"],
+    }
+    assert driver.calls == [("resume", "agent-a")]
+    transcript = await (await client.get("/api/channel/transcript?bot_id=bot-a&user_id=alice")).json()
+    assert [m["text"] for m in transcript["messages"]] == ["salut"]
+
+
+async def test_non_owner_is_refused_without_waking(env):
+    registry, driver, client = env
+    resp = await client.post("/api/channel/messages",
+                             json={"bot_id": "bot-a", "user_id": "bob", "text": "intrus"})
+    assert resp.status == 403
+    assert driver.calls == [] and registry.get("agent-a").buffer == []
+    assert registry.get("agent-a").state == State.SUSPENDED
+    assert registry.events[-1].kind == "rejected"
+
+
+async def test_unknown_bot_and_bad_body(env):
+    _, _, client = env
+    assert (await client.post("/api/channel/messages",
+                              json={"bot_id": "bot-z", "user_id": "x", "text": "t"})).status == 404
+    assert (await client.post("/api/channel/messages", json={"bot_id": "bot-a"})).status == 400

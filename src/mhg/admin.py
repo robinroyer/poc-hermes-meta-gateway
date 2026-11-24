@@ -1,0 +1,54 @@
+"""Admin view: every agent with its lifecycle state, machine status, buffer and crons."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from pathlib import Path
+
+from aiohttp import web
+
+from mhg.lifecycle import Lifecycle
+from mhg.machines.base import MachineDriver
+from mhg.registry import AgentRuntime, Registry
+from mhg.relay import RelayHub
+
+PAGE = Path(__file__).parent / "web" / "admin.html"
+
+
+def add_admin_routes(
+    app: web.Application,
+    registry: Registry,
+    lifecycle: Lifecycle,
+    relay: RelayHub,
+    driver: MachineDriver,
+    armed_for: Callable[[str], Sequence],
+) -> None:
+    async def agent_row(agent: AgentRuntime) -> dict:
+        return {
+            "id": agent.id,
+            "bot_id": agent.config.bot_id,
+            "owner": agent.config.owner,
+            "state": str(agent.state),
+            "machine": str(await driver.status(agent.id)),
+            "connected": relay.is_connected(agent.id),
+            "buffered": len(agent.buffer),
+            "armed": [{"job_id": j.job_id, "fire_at": j.fire_at.isoformat()} for j in armed_for(agent.id)],
+            "last_activity": agent.last_activity,
+        }
+
+    async def state(_: web.Request) -> web.Response:
+        agents = [await agent_row(agent) for agent in registry.all()]
+        events = [vars(e) for e in reversed(registry.events)]
+        return web.json_response({"agents": agents, "events": events})
+
+    async def wake(request: web.Request) -> web.Response:
+        agent = registry.find(request.match_info["agent_id"])
+        if agent is None:
+            raise web.HTTPNotFound()
+        lifecycle.ensure_awake(agent, "admin")
+        return web.json_response({"state": str(agent.state)}, status=202)
+
+    app.router.add_get("/api/admin/state", state)
+    app.router.add_post("/api/admin/agents/{agent_id}/wake", wake)
+    app.router.add_get("/admin", lambda _: web.FileResponse(PAGE))
+    app.router.add_get("/", lambda _: web.HTTPFound("/admin"))

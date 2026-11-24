@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="fr"><head><meta charset="utf-8"><title>Meta gateway — admin</title>
+<style>
+ body{font-family:system-ui,sans-serif;margin:2rem}
+ table{border-collapse:collapse}td,th{border:1px solid #ccc;padding:.3rem .6rem;text-align:left}
+ .running{background:#d4f7d4}.starting{background:#fff3c4}.draining{background:#ffe0b3}
+ .suspended{background:#dde8ff}.stopped{background:#eee}.error{background:#ffd0d0}
+ #events{font-family:monospace;font-size:.85rem}
+</style></head><body>
+<h1>Agents <small><a href="/channel">canal</a></small></h1>
+<table><thead><tr><th>agent</th><th>bot</th><th>propriétaire</th><th>état</th><th>machine</th>
+<th>relay</th><th>en attente</th><th>crons armés</th><th>dernière activité</th><th></th></tr></thead>
+<tbody id="agents"></tbody></table>
+<h2>Événements</h2><div id="events"></div>
+<script>
+const t = (s) => s ? new Date(s * 1000).toLocaleTimeString() : "—";
+async function wake(id) { await fetch(`/api/admin/agents/${id}/wake`, {method: "POST"}); refresh(); }
+async function refresh() {
+  const {agents, events} = await (await fetch("/api/admin/state")).json();
+  document.getElementById("agents").innerHTML = agents.map(a => `<tr class="${a.state}">
+    <td>${a.id}</td><td>${a.bot_id}</td><td>${a.owner}</td><td><b>${a.state}</b></td><td>${a.machine}</td>
+    <td>${a.connected ? "connecté" : "—"}</td><td>${a.buffered}</td>
+    <td>${a.armed.map(j => `${j.job_id} @ ${new Date(j.fire_at).toLocaleTimeString()}`).join("<br>") || "—"}</td>
+    <td>${t(a.last_activity)}</td><td><button onclick="wake('${a.id}')">réveiller</button></td></tr>`).join("");
+  document.getElementById("events").innerHTML = events.map(e =>
+    `<div>${t(e.at)} [${e.agent_id}] ${e.kind} ${e.detail.replace(/</g, "&lt;")}</div>`).join("");
+}
+setInterval(refresh, 1000); refresh();
+</script></body></html>

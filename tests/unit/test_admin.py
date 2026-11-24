@@ -1,0 +1,36 @@
+from datetime import UTC, datetime
+from types import SimpleNamespace
+
+from aiohttp import web
+
+from mhg.admin import add_admin_routes
+from mhg.lifecycle import Lifecycle
+from mhg.machines.base import MachineStatus
+from mhg.machines.fake import FakeDriver
+from mhg.registry import Registry
+from mhg.relay import RelayHub
+from mhg.transcripts import Transcripts
+
+
+async def test_admin_state_and_wake(aiohttp_client, agent_configs):
+    registry = Registry(agent_configs)
+    driver = FakeDriver({"agent-a": MachineStatus.SUSPENDED, "agent-b": MachineStatus.RUNNING})
+    lifecycle = Lifecycle(registry, driver, wake_timeout_s=5)
+    await lifecycle.sync_from_machines()
+    relay = RelayHub(registry, lifecycle, Transcripts(), secret_for=lambda _: None)
+    fire_at = datetime(2026, 11, 24, 18, 0, tzinfo=UTC)
+    armed = {"agent-a": [SimpleNamespace(job_id="j1", fire_at=fire_at)]}
+    app = web.Application()
+    add_admin_routes(app, registry, lifecycle, relay, driver, lambda agent_id: armed.get(agent_id, []))
+    client = await aiohttp_client(app)
+
+    state = await (await client.get("/api/admin/state")).json()
+    row = state["agents"][0]
+    assert row["id"] == "agent-a" and row["state"] == "suspended" and row["machine"] == "suspended"
+    assert row["armed"] == [{"job_id": "j1", "fire_at": fire_at.isoformat()}]
+    assert row["connected"] is False and row["buffered"] == 0
+    assert state["events"][0]["kind"] == "state"
+
+    assert (await client.post("/api/admin/agents/agent-a/wake")).status == 202
+    assert (await client.post("/api/admin/agents/nobody/wake")).status == 404
+    assert (await client.get("/admin")).status == 200
