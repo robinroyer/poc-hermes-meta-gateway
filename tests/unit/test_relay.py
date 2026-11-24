@@ -166,6 +166,8 @@ async def test_live_send_failure_buffers_the_event(env, monkeypatch):
     monkeypatch.setattr(hub._sessions["agent-a"].ws, "send_str", broken_send)
     await hub.deliver(agent, event("fragile"))
     assert [b.event["text"] for b in agent.buffer] == ["fragile"]
+    assert [e.detail for e in registry.events if e.kind == "channel.message"] == [
+        "alice → bot-a: fragile (buffered)"]
 
 
 @pytest.mark.parametrize("junk", ["[]", "1", '"text"', "null", "{not json"])
