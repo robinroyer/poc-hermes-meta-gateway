@@ -1,0 +1,60 @@
+"""Agent declarations and per-agent secrets derived from one master key."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import secrets
+from dataclasses import dataclass
+from pathlib import Path
+
+import yaml
+
+RELAY = "relay"  # relay WS upgrade secret
+NOUS = "nous"  # fake Nous access token, identifies the agent on the NAS API
+WAKE = "wake"  # token in the sleep/wake URLs
+API = "api"  # Hermes API_SERVER_KEY
+
+
+@dataclass(frozen=True)
+class AgentConfig:
+    id: str
+    bot_id: str
+    owner: str
+    api_port: int
+
+
+@dataclass(frozen=True)
+class Settings:
+    agents: tuple[AgentConfig, ...]
+    master_key: bytes
+    state_dir: Path
+    public_host: str = "host.docker.internal"
+    http_port: int = 8080
+    https_port: int = 8443
+
+    def secret(self, agent_id: str, purpose: str) -> str:
+        return derive_secret(self.master_key, agent_id, purpose)
+
+    @property
+    def portal_url(self) -> str:
+        return f"http://{self.public_host}:{self.http_port}"
+
+
+def derive_secret(master_key: bytes, agent_id: str, purpose: str) -> str:
+    return hmac.new(master_key, f"{purpose}:{agent_id}".encode(), hashlib.sha256).hexdigest()
+
+
+def load_settings(agents_file: Path, state_dir: Path) -> Settings:
+    raw = yaml.safe_load(agents_file.read_text())
+    agents = tuple(AgentConfig(**entry) for entry in raw["agents"])
+    return Settings(agents=agents, master_key=_master_key(state_dir), state_dir=state_dir)
+
+
+def _master_key(state_dir: Path) -> bytes:
+    state_dir.mkdir(parents=True, exist_ok=True)
+    key_file = state_dir / "master.key"
+    if not key_file.exists():
+        key_file.write_bytes(secrets.token_bytes(32))
+        key_file.chmod(0o600)
+    return key_file.read_bytes()

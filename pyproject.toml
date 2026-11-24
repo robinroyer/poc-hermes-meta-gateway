@@ -1,0 +1,39 @@
+[project]
+name = "meta-hermes-gateway"
+version = "0.1.0"
+description = "POC: meta gateway fronting Hermes agents (relay connector + Chronos NAS + lifecycle)"
+requires-python = ">=3.12"
+dependencies = [
+  "aiohttp>=3.10",
+  "docker>=7.1",
+  "PyJWT[crypto]>=2.9",
+  "cryptography>=43",
+  "PyYAML>=6",
+]
+
+[project.scripts]
+mhg = "mhg.app:main"
+
+[dependency-groups]
+dev = ["pytest>=8", "pytest-aiohttp>=1.0", "pytest-asyncio>=0.24", "ruff>=0.6"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/mhg"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+addopts = "-m 'not e2e'"
+markers = [
+  "docker: needs a local Docker daemon",
+  "e2e: full scenario against real Hermes containers (slow)",
+]
+
+[tool.ruff]
+line-length = 100
+src = ["src", "tests", "scripts", "fake_llm"]
