@@ -1,4 +1,4 @@
-"""End-to-end: 3 real Hermes containers behind the meta gateway. Slow (~6 min).
+"""End-to-end: 3 real Hermes containers behind the meta gateway. Slow (~12 min).
 
 Black-box: starts the gateway (`python -m mhg.app`) and the fleet, then drives the HTTP APIs
 only. The scenarios run in order and share one fleet."""
@@ -11,6 +11,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime
 from functools import cache
 from pathlib import Path
 
@@ -22,6 +23,9 @@ pytestmark = pytest.mark.e2e
 ROOT = Path(__file__).resolve().parents[2]
 STATE_DIR = ROOT / ".mhg"
 GATEWAY_LOG = STATE_DIR / "e2e-gateway.log"
+# The gateway's persisted cron catalogue: it refers to jobs of the agents' homes, which
+# fleet.py down deletes, so every run starts and ends without one.
+CRON_CATALOGUE = STATE_DIR / "chronos.json"
 # A wake less than ~60 s after a pause still waits for the rest of Hermes' relay re-dial
 # hold (README, "Scale-to-zero and docker pause"). Latency scenarios let it expire first.
 REDIAL_HOLD_S = 60
@@ -127,6 +131,7 @@ def start_gateway(log) -> subprocess.Popen:
 @pytest.fixture(scope="module")
 def fleet():
     STATE_DIR.mkdir(exist_ok=True)
+    CRON_CATALOGUE.unlink(missing_ok=True)
     with GATEWAY_LOG.open("w") as log:
         gateway = None
         try:
@@ -138,6 +143,7 @@ def fleet():
             subprocess.run([sys.executable, "scripts/fleet.py", "down"], cwd=ROOT, check=False)
             if gateway is not None:
                 stop_gateway(gateway)
+            CRON_CATALOGUE.unlink(missing_ok=True)
 
 
 def test_1_all_agents_connect(fleet):
@@ -152,6 +158,9 @@ def test_2_idle_agents_suspend_themselves(fleet):
         transitions = [e["detail"] for e in events_since(agent_id, 0, "state")]
         assert any(d.endswith("draining (going_idle)") for d in transitions), transitions
         assert any(d.endswith("suspended (idle)") for d in transitions), transitions
+        assert events_since(agent_id, 0, "idle.going_idle")
+        sleeps = [e["detail"] for e in events_since(agent_id, 0, "idle.sleep")]
+        assert "accepted (machine suspended)" in sleeps, sleeps
 
 
 def test_3_foreign_user_is_refused_without_wake(fleet):
@@ -162,6 +171,8 @@ def test_3_foreign_user_is_refused_without_wake(fleet):
     assert agent_a["state"] == "suspended" and agent_a["machine"] == "suspended"
     assert not wake_events("agent-a", since)
     assert not replies("bot-a", "bob")
+    assert [e["detail"] for e in events_since("agent-a", since, "channel.rejected")] == [
+        "bob is not the owner of bot-a (message)"]
 
 
 def test_4_message_wakes_only_its_agent_and_is_delivered_once(fleet):
@@ -203,4 +214,114 @@ def test_5_cron_wakes_only_its_agent_and_delivers(fleet):
     job_id = armed[0]["job_id"]
     assert any(e["detail"] == f"{job_id} → 202" for e in events_since("agent-c", since, "cron.fired"))
     assert [e["detail"] for e in wake_events("agent-c", since)] == [f"cron {job_id}"]
+    assert not wake_events("agent-a", since) and not wake_events("agent-b", since)
+
+
+CRON_NAME = "e2e-rappel-carol"
+CRON_PROMPT = "Rappel e2e pour carol"
+# Waiting past the next fire of a deleted job proves it never fires again; skip it if far away.
+MAX_NO_FIRE_WAIT_S = 240
+
+
+def channel_crons(user_id: str) -> tuple[int, dict]:
+    return call("GET", f"/api/channel/crons?bot_id=bot-c&user_id={user_id}")
+
+
+def add_cron(user_id: str) -> tuple[int, dict]:
+    return call("POST", "/api/channel/crons", {"bot_id": "bot-c", "user_id": user_id,
+                                               "name": CRON_NAME, "schedule": "every 3m",
+                                               "prompt": CRON_PROMPT})
+
+
+def delete_cron(job_id: str) -> tuple[int, dict]:
+    return call("DELETE", f"/api/channel/crons/{job_id}?bot_id=bot-c&user_id=carol")
+
+
+def admin_cron(job_id: str) -> dict | None:
+    return next((c for c in crons() if c["job_id"] == job_id), None)
+
+
+def metadata(cron: dict) -> dict:
+    return {key: cron[key] for key in ("job_id", "name", "schedule", "prompt", "deliver")}
+
+
+def cron_outputs() -> list[str]:
+    return [m["text"] for m in replies("bot-c", "carol")
+            if f"Cronjob Response: {CRON_NAME}" in m["text"]]
+
+
+def details(agent_id: str, since: float, kind: str) -> list[str]:
+    return [e["detail"] for e in events_since(agent_id, since, kind)]
+
+
+def test_6_owner_manages_crons_from_the_channel(fleet):
+    # test_5's job fires every 3 min and would blur which job woke agent-c: carol deletes it
+    # from the channel. It was created with the Hermes CLI, so the gateway only knows its name
+    # through metadata enrichment on provision.
+    for leftover in [c["job_id"] for c in crons() if c["agent_id"] == "agent-c"]:
+        wait_until(lambda job=leftover: (admin_cron(job) or {}).get("name") == "bonjour-carol",
+                   60, "test_5 cron metadata")
+        assert delete_cron(leftover) == (200, {"deleted": leftover})
+    since = time.time()
+
+    # carol adds a cron through the channel (agent-c is woken if needed, Hermes creates it).
+    status, body = add_cron("carol")
+    assert status == 201, body
+    added = body["cron"]
+    job_id = added["job_id"]
+    assert (added["name"], added["prompt"], added["deliver"]) == (
+        CRON_NAME, CRON_PROMPT, "telegram:carol") and added["schedule"], added
+    armed = wait_until(lambda: admin_cron(job_id), 60, "cron provisioned on agent-c")
+    assert (armed["agent_id"], armed["owner"], armed["bot_id"]) == ("agent-c", "carol", "bot-c")
+    assert metadata(armed) == metadata(added) and armed["fire_at"]
+    status, body = channel_crons("carol")
+    assert status == 200 and [metadata(c) for c in body["crons"]] == [metadata(added)], body
+    assert details("agent-c", since, "channel.cron.add") == [
+        f"carol added {CRON_NAME} ({added['schedule']}) → {job_id}"]
+
+    # While agent-c sleeps: bob is refused, and carol's listing serves the gateway's catalogue.
+    # Neither wakes it.
+    wait_until(lambda: agents()["agent-c"]["state"] == "suspended", 300, "agent-c asleep")
+    fire_at = datetime.fromisoformat(armed["fire_at"]).timestamp()
+    assert time.time() < fire_at - 5, "agent-c fell asleep too late to observe it before the fire"
+    asleep_since = time.time()
+    assert channel_crons("bob")[0] == 403
+    assert add_cron("bob")[0] == 403
+    status, body = channel_crons("carol")
+    assert status == 200 and body["crons"] == [{key: armed[key] for key in body["crons"][0]}], body
+    time.sleep(3)
+    agent_c = agents()["agent-c"]
+    assert agent_c["state"] == "suspended" and agent_c["machine"] == "suspended"
+    assert not wake_events("agent-c", asleep_since)
+    assert sorted(details("agent-c", asleep_since, "channel.rejected")) == [
+        "bob is not the owner of bot-c (cron.add)", "bob is not the owner of bot-c (cron.list)"]
+
+    # At fire time only agent-c wakes and carol receives the output exactly once; the job keeps
+    # its metadata once Hermes provisions the next occurrence.
+    wait_until(cron_outputs, fire_at - time.time() + 180, "cron output for carol")
+    time.sleep(5)  # room for a duplicate delivery to show up
+    outputs = cron_outputs()
+    assert len(outputs) == 1, outputs
+    assert f"[agent-c] reçu : {CRON_PROMPT}" in outputs[0]
+    assert details("agent-c", asleep_since, "wake") == [f"cron {job_id}"]
+    rearmed = wait_until(lambda: (c := admin_cron(job_id)) and c["fire_at"] != armed["fire_at"]
+                         and c, 60, "next occurrence provisioned")
+    assert metadata(rearmed) == metadata(added)
+    assert rearmed["last_fire_at"] == armed["fire_at"]
+    assert rearmed["last_status"].startswith("accepted"), rearmed
+
+    # carol deletes it: gone from both listings and it never fires again.
+    assert delete_cron(job_id) == (200, {"deleted": job_id})
+    deleted_at = time.time()
+    assert job_id not in {c["job_id"] for c in channel_crons("carol")[1]["crons"]}
+    assert admin_cron(job_id) is None
+    assert details("agent-c", since, "channel.cron.delete") == [f"carol deleted {job_id}"]
+    no_fire_until = datetime.fromisoformat(rearmed["fire_at"]).timestamp() + 30
+    if no_fire_until - time.time() <= MAX_NO_FIRE_WAIT_S:
+        time.sleep(max(0.0, no_fire_until - time.time()))
+    else:
+        print(f"\nnext fire of the deleted job too far away ({rearmed['fire_at']}), not waited for")
+    assert cron_outputs() == outputs
+    assert not [d for d in details("agent-c", deleted_at, "cron.fire") if job_id in d]
+    assert not wake_events("agent-c", deleted_at)
     assert not wake_events("agent-a", since) and not wake_events("agent-b", since)
