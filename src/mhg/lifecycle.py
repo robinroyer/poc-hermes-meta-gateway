@@ -9,10 +9,14 @@ from collections.abc import Callable
 
 from aiohttp import web
 
-from mhg.machines.base import MachineDriver, MachineStatus
+from mhg.machines.base import MachineDriver, MachineError, MachineStatus
 from mhg.registry import ASLEEP, AgentRuntime, Registry, State
 
 _STATE_AT_BOOT = {MachineStatus.RUNNING: State.STARTING, MachineStatus.SUSPENDED: State.SUSPENDED}
+
+
+class SuspendError(Exception):
+    """Driver failure during suspend."""
 
 
 class Lifecycle:
@@ -44,8 +48,15 @@ class Lifecycle:
         if agent.state != State.DRAINING or agent.buffer or agent.wake_requested:
             self._registry.log(agent.id, "sleep", f"refused (state={agent.state})")
             return False
-        await self._driver.suspend(agent.id)
+        try:
+            await self._driver.suspend(agent.id)
+        except MachineError as exc:
+            self._registry.set_state(agent, State.ERROR, f"suspend failed: {exc}")
+            raise SuspendError(f"suspend failed: {exc}") from exc
         self._registry.set_state(agent, State.SUSPENDED, "idle")
+        # Guard against lost-wakeup race: if work arrived during suspend, wake the agent
+        if agent.buffer or agent.wake_requested:
+            self.ensure_awake(agent, "work arrived during suspend")
         return True
 
     async def _wake(self, agent: AgentRuntime, reason: str) -> None:
@@ -74,15 +85,20 @@ class Lifecycle:
             agent = self._registry.find(request.match_info["agent_id"])
             if agent is None:
                 raise web.HTTPNotFound()
-            if not hmac.compare_digest(request.query.get("token", ""), token_for(agent.id)):
+            given = request.query.get("token", "")
+            expected = token_for(agent.id)
+            if not hmac.compare_digest(given.encode(), expected.encode()):
                 raise web.HTTPUnauthorized()
             return agent
 
         async def sleep(request: web.Request) -> web.Response:
             agent = await authorized_agent(request)
-            if await self.sleep(agent):
-                return web.json_response({"ok": True})
-            return web.json_response({"ok": False}, status=409)
+            try:
+                if await self.sleep(agent):
+                    return web.json_response({"ok": True})
+                return web.json_response({"ok": False}, status=409)
+            except SuspendError:
+                return web.json_response({"ok": False}, status=502)
 
         async def wake(request: web.Request) -> web.Response:
             agent = await authorized_agent(request)

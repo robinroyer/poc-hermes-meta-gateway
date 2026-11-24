@@ -2,7 +2,7 @@ import asyncio
 
 from aiohttp import web
 
-from mhg.lifecycle import Lifecycle
+from mhg.lifecycle import Lifecycle, SuspendError
 from mhg.machines.base import MachineStatus
 from mhg.machines.fake import FakeDriver
 from mhg.registry import BufferedEvent, Registry, State
@@ -12,6 +12,14 @@ def make(agent_configs, statuses, wake_timeout_s=1.0):
     registry = Registry(agent_configs)
     driver = FakeDriver(statuses)
     return registry, driver, Lifecycle(registry, driver, wake_timeout_s=wake_timeout_s)
+
+
+class SlowFakeDriver(FakeDriver):
+    """FakeDriver that suspends asynchronously to simulate I/O."""
+
+    async def suspend(self, agent_id: str) -> None:
+        await asyncio.sleep(0.001)  # simulate I/O delay
+        self._apply("suspend", agent_id)
 
 
 async def test_sync_from_machines(agent_configs):
@@ -95,3 +103,65 @@ async def test_routes_check_token(aiohttp_client, agent_configs):
     assert (await client.get("/wake/agent-a?token=tok-agent-a")).status == 200
     await asyncio.sleep(0)  # let the wake task run
     assert ("resume", "agent-a") in driver.calls
+
+
+async def test_routes_reject_non_ascii_token(aiohttp_client, agent_configs):
+    _, _, lifecycle = make(agent_configs, {"agent-a": MachineStatus.RUNNING})
+    app = web.Application()
+    lifecycle.add_routes(app, token_for=lambda agent_id: f"tok-{agent_id}")
+    client = await aiohttp_client(app)
+    assert (await client.post("/sleep/agent-a?token=é")).status == 401
+
+
+async def test_sleep_wakes_agent_if_work_arrives_during_suspend(agent_configs):
+    registry = Registry(agent_configs)
+    driver = SlowFakeDriver({"agent-a": MachineStatus.RUNNING})
+    lifecycle = Lifecycle(registry, driver, wake_timeout_s=1.0)
+    agent = registry.get("agent-a")
+    agent.state = State.DRAINING
+
+    async def buffer_event_soon():
+        await asyncio.sleep(0.0005)  # let suspend start
+        agent.buffer.append(BufferedEvent("b1", {}))
+
+    task = asyncio.create_task(buffer_event_soon())
+    result = await lifecycle.sleep(agent)
+    await task
+
+    # sleep should still return True (suspend did happen)
+    assert result is True
+    # but the agent should have been re-woken by ensure_awake
+    await asyncio.sleep(0)  # let wake task run
+    registry.set_state(agent, State.RUNNING, "handshake")
+    await asyncio.sleep(0)  # let wake task complete
+    assert agent.state == State.RUNNING
+    assert ("suspend", "agent-a") in driver.calls
+    assert ("resume", "agent-a") in driver.calls
+
+
+async def test_sleep_handles_suspend_failure(agent_configs):
+    registry, driver, lifecycle = make(agent_configs, {"agent-a": MachineStatus.RUNNING})
+    agent = registry.get("agent-a")
+    agent.state = State.DRAINING
+    driver.fail_on.add("suspend")
+    try:
+        await lifecycle.sleep(agent)
+        assert False, "should raise SuspendError"
+    except SuspendError:
+        pass
+    assert agent.state == State.ERROR
+
+
+async def test_routes_suspend_failure_returns_502(aiohttp_client, agent_configs):
+    registry = Registry(agent_configs)
+    driver = FakeDriver({"agent-a": MachineStatus.RUNNING})
+    lifecycle = Lifecycle(registry, driver)
+    app = web.Application()
+    lifecycle.add_routes(app, token_for=lambda agent_id: f"tok-{agent_id}")
+    client = await aiohttp_client(app)
+    agent = registry.get("agent-a")
+    agent.state = State.DRAINING
+    driver.fail_on.add("suspend")
+    response = await client.post("/sleep/agent-a?token=tok-agent-a")
+    assert response.status == 502
+    assert agent.state == State.ERROR
