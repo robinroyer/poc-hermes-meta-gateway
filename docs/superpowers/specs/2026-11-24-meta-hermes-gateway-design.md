@@ -155,8 +155,11 @@ stop → `docker stop/start`. Default `pause`.
 - **Wake rule**: when an event is buffered (or a cron fire is due) for an agent in
   `stopped` or `suspended`, call `driver.resume` (or `start` if absent/stopped).
   Single-flight per agent: concurrent triggers share one wake.
+- **Wake requested while draining** (message or cron due between `going_idle` and
+  the sleep request): flag `wake_requested` on the agent; cleared when `running`.
 - **Sleep request** (`POST /sleep/{id}` from Hermes' idle watcher, token checked):
-  - refused with `409` if the agent is not `draining` or its buffer is non-empty
+  - refused with `409` if the agent is not `draining`, its buffer is non-empty or
+    `wake_requested` is set
     (Hermes is fail-awake: it abandons the suspend, re-dials, we drain);
   - otherwise `driver.suspend` **then** respond `200` (the response reaches Hermes
     after unpause; pausing before answering means no re-dial can slip in between).
@@ -228,7 +231,8 @@ Plain HTML + vanilla JS, polling JSON every second.
 - `/admin`: one row per agent: id, bot, owner, lifecycle state, machine status
   (from the driver), connected, buffered count, armed crons (job + fire_at), last
   activity; plus the last 100 events (wake reason, sleep, rejection, cron
-  provision/fire, buffer drain). Buttons: wake, force suspend.
+  provision/fire, buffer drain). Button: wake. (No force-suspend: suspending
+  without the `going_idle` drain would freeze a live relay session.)
 - JSON: `GET /api/admin/state`, `GET /api/channel/transcript?bot_id&user_id`,
   `POST /api/channel/messages`, `POST /api/admin/agents/{id}/wake|suspend`.
 
