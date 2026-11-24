@@ -1,0 +1,93 @@
+"""Per-agent wake/sleep decisions. Hermes decides when it is idle (relay going_idle +
+POST /sleep); we decide when it must wake (buffered inbound, cron due, admin)."""
+
+from __future__ import annotations
+
+import asyncio
+import hmac
+from collections.abc import Callable
+
+from aiohttp import web
+
+from mhg.machines.base import MachineDriver, MachineStatus
+from mhg.registry import ASLEEP, AgentRuntime, Registry, State
+
+_STATE_AT_BOOT = {MachineStatus.RUNNING: State.STARTING, MachineStatus.SUSPENDED: State.SUSPENDED}
+
+
+class Lifecycle:
+    def __init__(self, registry: Registry, driver: MachineDriver, wake_timeout_s: float = 120.0):
+        self._registry = registry
+        self._driver = driver
+        self._wake_timeout_s = wake_timeout_s
+        self._waking: dict[str, asyncio.Task] = {}
+
+    async def sync_from_machines(self) -> None:
+        for agent in self._registry.all():
+            status = await self._driver.status(agent.id)
+            state = _STATE_AT_BOOT.get(status, State.STOPPED)
+            self._registry.set_state(agent, state, f"machine {status}")
+
+    def ensure_awake(self, agent: AgentRuntime, reason: str) -> asyncio.Task | None:
+        if agent.state == State.RUNNING:
+            return None
+        agent.wake_requested = True
+        if agent.state not in ASLEEP:
+            return None
+        task = self._waking.get(agent.id)
+        if task is None or task.done():
+            task = asyncio.create_task(self._wake(agent, reason))
+            self._waking[agent.id] = task
+        return task
+
+    async def sleep(self, agent: AgentRuntime) -> bool:
+        if agent.state != State.DRAINING or agent.buffer or agent.wake_requested:
+            self._registry.log(agent.id, "sleep", f"refused (state={agent.state})")
+            return False
+        await self._driver.suspend(agent.id)
+        self._registry.set_state(agent, State.SUSPENDED, "idle")
+        return True
+
+    async def _wake(self, agent: AgentRuntime, reason: str) -> None:
+        self._registry.log(agent.id, "wake", reason)
+        self._registry.set_state(agent, State.STARTING, reason)
+        try:
+            await self._power_on(agent.id)
+        except Exception as exc:  # noqa: BLE001 - any driver failure leaves the agent in error
+            self._registry.set_state(agent, State.ERROR, f"wake failed: {exc}")
+            return
+        if (
+            not await self._registry.wait_for_state(agent, State.RUNNING, self._wake_timeout_s)
+            and agent.state == State.STARTING
+        ):
+            self._registry.set_state(agent, State.ERROR, "no relay handshake in time")
+
+    async def _power_on(self, agent_id: str) -> None:
+        status = await self._driver.status(agent_id)
+        if status == MachineStatus.SUSPENDED:
+            await self._driver.resume(agent_id)
+        elif status != MachineStatus.RUNNING:
+            await self._driver.start(agent_id)
+
+    def add_routes(self, app: web.Application, token_for: Callable[[str], str]) -> None:
+        async def authorized_agent(request: web.Request) -> AgentRuntime:
+            agent = self._registry.find(request.match_info["agent_id"])
+            if agent is None:
+                raise web.HTTPNotFound()
+            if not hmac.compare_digest(request.query.get("token", ""), token_for(agent.id)):
+                raise web.HTTPUnauthorized()
+            return agent
+
+        async def sleep(request: web.Request) -> web.Response:
+            agent = await authorized_agent(request)
+            if await self.sleep(agent):
+                return web.json_response({"ok": True})
+            return web.json_response({"ok": False}, status=409)
+
+        async def wake(request: web.Request) -> web.Response:
+            agent = await authorized_agent(request)
+            self.ensure_awake(agent, "wake url")
+            return web.json_response({"ok": True})
+
+        app.router.add_post("/sleep/{agent_id}", sleep)
+        app.router.add_route("*", "/wake/{agent_id}", wake)

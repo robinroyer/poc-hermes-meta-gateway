@@ -1,0 +1,97 @@
+import asyncio
+
+from aiohttp import web
+
+from mhg.lifecycle import Lifecycle
+from mhg.machines.base import MachineStatus
+from mhg.machines.fake import FakeDriver
+from mhg.registry import BufferedEvent, Registry, State
+
+
+def make(agent_configs, statuses, wake_timeout_s=1.0):
+    registry = Registry(agent_configs)
+    driver = FakeDriver(statuses)
+    return registry, driver, Lifecycle(registry, driver, wake_timeout_s=wake_timeout_s)
+
+
+async def test_sync_from_machines(agent_configs):
+    registry, _, lifecycle = make(
+        agent_configs, {"agent-a": MachineStatus.SUSPENDED, "agent-b": MachineStatus.RUNNING}
+    )
+    await lifecycle.sync_from_machines()
+    assert registry.get("agent-a").state == State.SUSPENDED
+    assert registry.get("agent-b").state == State.STARTING
+
+
+async def test_wake_resumes_only_the_target_once(agent_configs):
+    registry, driver, lifecycle = make(
+        agent_configs, {"agent-a": MachineStatus.SUSPENDED, "agent-b": MachineStatus.SUSPENDED}
+    )
+    await lifecycle.sync_from_machines()
+    agent = registry.get("agent-a")
+    first = lifecycle.ensure_awake(agent, "message")
+    second = lifecycle.ensure_awake(agent, "message")
+    assert first is second
+    await asyncio.sleep(0)  # let the wake task power the machine on
+    registry.set_state(agent, State.RUNNING, "handshake")  # what the relay does on hello
+    await first
+    assert driver.calls == [("resume", "agent-a")]
+    assert registry.get("agent-b").state == State.SUSPENDED
+
+
+async def test_wake_starts_a_stopped_machine_and_errors_without_handshake(agent_configs):
+    registry, driver, lifecycle = make(agent_configs, {"agent-a": MachineStatus.STOPPED}, 0.2)
+    agent = registry.get("agent-a")
+    await lifecycle.ensure_awake(agent, "cron j1")
+    assert driver.calls == [("start", "agent-a")]
+    assert agent.state == State.ERROR
+
+
+async def test_wake_failure_sets_error(agent_configs):
+    registry, driver, lifecycle = make(agent_configs, {"agent-a": MachineStatus.SUSPENDED})
+    driver.fail_on.add("resume")
+    agent = registry.get("agent-a")
+    agent.state = State.SUSPENDED
+    await lifecycle.ensure_awake(agent, "message")
+    assert agent.state == State.ERROR
+
+
+async def test_ensure_awake_is_noop_when_running_and_flags_when_draining(agent_configs):
+    registry, driver, lifecycle = make(agent_configs, {"agent-a": MachineStatus.RUNNING})
+    agent = registry.get("agent-a")
+    agent.state = State.RUNNING
+    assert lifecycle.ensure_awake(agent, "cron") is None and not agent.wake_requested
+    agent.state = State.DRAINING
+    assert lifecycle.ensure_awake(agent, "message") is None and agent.wake_requested
+    assert driver.calls == []
+
+
+async def test_sleep_rules(agent_configs):
+    registry, driver, lifecycle = make(agent_configs, {"agent-a": MachineStatus.RUNNING})
+    agent = registry.get("agent-a")
+    agent.state = State.RUNNING
+    assert not await lifecycle.sleep(agent)  # not draining
+    agent.state = State.DRAINING
+    agent.buffer.append(BufferedEvent("b1", {}))
+    assert not await lifecycle.sleep(agent)  # pending inbound
+    agent.buffer.clear()
+    agent.wake_requested = True
+    assert not await lifecycle.sleep(agent)  # pending wake (cron due)
+    agent.wake_requested = False
+    assert await lifecycle.sleep(agent)
+    assert agent.state == State.SUSPENDED and driver.calls == [("suspend", "agent-a")]
+
+
+async def test_routes_check_token(aiohttp_client, agent_configs):
+    registry, driver, lifecycle = make(agent_configs, {"agent-a": MachineStatus.RUNNING})
+    app = web.Application()
+    lifecycle.add_routes(app, token_for=lambda agent_id: f"tok-{agent_id}")
+    client = await aiohttp_client(app)
+    assert (await client.post("/sleep/agent-a?token=bad")).status == 401
+    assert (await client.post("/sleep/nobody?token=tok-nobody")).status == 404
+    assert (await client.post("/sleep/agent-a?token=tok-agent-a")).status == 409
+    registry.get("agent-a").state = State.DRAINING
+    assert (await client.post("/sleep/agent-a?token=tok-agent-a")).status == 200
+    assert (await client.get("/wake/agent-a?token=tok-agent-a")).status == 200
+    await asyncio.sleep(0)  # let the wake task run
+    assert ("resume", "agent-a") in driver.calls
