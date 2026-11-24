@@ -130,6 +130,20 @@ async def test_unexpected_close_while_running_goes_starting(env):
     assert await registry.wait_for_state(agent, State.STARTING, timeout=2)
 
 
+async def test_message_after_unexpected_close_wakes_the_agent_and_errors_without_handshake(env):
+    registry, driver, hub, _, client = env
+    driver.statuses["agent-a"] = MachineStatus.STOPPED  # the container died with the socket
+    hermes = FakeHermes(client, "agent-a", "sa", "bot-a")
+    await hermes.connect()
+    await hermes.handshake()
+    await hermes.ws.close()
+    agent = registry.get("agent-a")
+    assert await registry.wait_for_state(agent, State.STARTING, timeout=2)
+    await hub.deliver(agent, event("anyone there?"))
+    await wait_until(lambda: driver.calls == [("start", "agent-a")])
+    assert len(agent.buffer) == 1
+
+
 async def test_relay_policy_is_accepted(env):
     *_, client = env
     assert (await client.post("/relay/policy", json={"platform": "telegram"})).status == 200
@@ -208,3 +222,21 @@ async def test_frames_from_a_replaced_session_are_ignored(env):
                    "action": {"op": "send", "chat_id": "alice", "content": "stale"}}
     await hub._on_text(stale_session, json.dumps(stale_frame) + "\n")
     assert transcripts.get("bot-a", "alice") == []
+
+
+async def test_late_ack_after_going_idle_does_not_resume_the_agent(env):
+    registry, _, hub, _, client = env
+    agent = registry.get("agent-a")
+    await hub.deliver(agent, event("one"))
+    hermes = FakeHermes(client, "agent-a", "sa", "bot-a")
+    await hermes.connect()
+    await hermes.handshake()
+    first = await hermes.recv()
+    await hermes.send({"type": "going_idle"})
+    assert (await hermes.recv())["type"] == "going_idle_ack"
+    assert agent.state == State.DRAINING
+    await hermes.send({"type": "inbound_ack", "bufferId": first["bufferId"]})
+    await hermes.send({"type": "outbound", "requestId": "sync", "action": {"op": "send"}})
+    assert (await hermes.recv())["type"] == "outbound_result"  # the ack was processed before
+    assert agent.state == State.DRAINING
+    assert not hub._sessions["agent-a"].live

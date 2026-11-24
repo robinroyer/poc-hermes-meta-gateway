@@ -46,6 +46,7 @@ class _Session:
     agent: AgentRuntime
     ws: web.WebSocketResponse
     live: bool = False
+    idle: bool = False  # Hermes sent going_idle: this session never becomes live again
     in_flight: str | None = None  # bufferId awaiting its inbound_ack
 
 
@@ -170,6 +171,8 @@ class RelayHub:
 
     async def _drain_next(self, session: _Session) -> None:
         agent = session.agent
+        if session.idle:
+            return
         if not agent.buffer:
             session.live, session.in_flight = True, None
             self._registry.set_state(agent, State.RUNNING, "relay connected")
@@ -202,7 +205,7 @@ class RelayHub:
         })
 
     async def _on_going_idle(self, session: _Session, frame: dict) -> None:
-        session.live = False
+        session.live, session.idle, session.in_flight = False, True, None
         self._registry.set_state(session.agent, State.DRAINING, "going_idle")
         await _send(session.ws, {"type": "going_idle_ack"})
 

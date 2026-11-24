@@ -43,10 +43,14 @@ class Lifecycle:
         if agent.state == State.RUNNING:
             return None
         agent.wake_requested = True
-        if agent.state not in ASLEEP:
-            return None
         task = self._waking.get(agent.id)
-        if task is None or task.done():
+        waking = task is not None and not task.done()
+        # STARTING without a wake task: nobody watches for the handshake (socket closed
+        # unexpectedly, or the machine was found running at boot).
+        orphaned = agent.state == State.STARTING and not waking
+        if agent.state not in ASLEEP and not orphaned:
+            return None
+        if not waking:
             task = asyncio.create_task(self._wake(agent, reason))
             self._waking[agent.id] = task
         return task

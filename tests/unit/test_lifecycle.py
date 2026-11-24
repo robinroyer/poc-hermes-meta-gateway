@@ -55,6 +55,39 @@ async def test_wake_starts_a_stopped_machine_and_errors_without_handshake(agent_
     assert agent.state == State.ERROR
 
 
+async def test_orphaned_starting_agent_is_woken_and_errors_without_handshake(agent_configs):
+    registry, driver, lifecycle = make(agent_configs, {"agent-a": MachineStatus.STOPPED}, 0.2)
+    agent = registry.get("agent-a")
+    agent.state = State.STARTING  # e.g. relay socket closed, or found running at gateway boot
+    task = lifecycle.ensure_awake(agent, "message")
+    assert task is not None and agent.wake_requested
+    await task
+    assert driver.calls == [("start", "agent-a")]
+    assert agent.state == State.ERROR
+
+
+async def test_orphaned_starting_agent_on_running_machine_is_not_restarted(agent_configs):
+    registry, driver, lifecycle = make(agent_configs, {"agent-a": MachineStatus.RUNNING}, 0.2)
+    await lifecycle.sync_from_machines()
+    agent = registry.get("agent-a")
+    await lifecycle.ensure_awake(agent, "admin")
+    assert driver.calls == []
+    assert agent.state == State.ERROR
+
+
+async def test_starting_agent_with_a_live_wake_task_keeps_a_single_flight(agent_configs):
+    registry, driver, lifecycle = make(agent_configs, {"agent-a": MachineStatus.STOPPED})
+    agent = registry.get("agent-a")
+    agent.state = State.STARTING
+    first = lifecycle.ensure_awake(agent, "message")
+    second = lifecycle.ensure_awake(agent, "admin")
+    assert first is not None and second is None  # the live wake task already covers it
+    await asyncio.sleep(0)
+    registry.set_state(agent, State.RUNNING, "handshake")
+    await first
+    assert driver.calls == [("start", "agent-a")]
+
+
 async def test_wake_failure_sets_error(agent_configs):
     registry, driver, lifecycle = make(agent_configs, {"agent-a": MachineStatus.SUSPENDED})
     driver.fail_on.add("resume")
