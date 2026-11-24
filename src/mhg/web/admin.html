@@ -15,6 +15,13 @@
 <script>
 const t = (s) => s ? new Date(s * 1000).toLocaleTimeString() : "—";
 const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+document.getElementById("agents").addEventListener("click", async (e) => {
+  if (e.target.tagName === "BUTTON") {
+    const id = e.target.getAttribute("data-id");
+    await fetch(`/api/admin/agents/${id}/wake`, {method: "POST"});
+    refresh();
+  }
+});
 async function refresh() {
   const {agents, events} = await (await fetch("/api/admin/state")).json();
   document.getElementById("agents").innerHTML = agents.map(a => `<tr class="${esc(a.state)}">
@@ -22,13 +29,6 @@ async function refresh() {
     <td>${a.connected ? "connecté" : "—"}</td><td>${a.buffered}</td>
     <td>${a.armed.map(j => `${esc(j.job_id)} @ ${new Date(j.fire_at).toLocaleTimeString()}`).join("<br>") || "—"}</td>
     <td>${t(a.last_activity)}</td><td><button data-id="${esc(a.id)}">réveiller</button></td></tr>`).join("");
-  document.getElementById("agents").addEventListener("click", async (e) => {
-    if (e.target.tagName === "BUTTON") {
-      const id = e.target.getAttribute("data-id");
-      await fetch(`/api/admin/agents/${id}/wake`, {method: "POST"});
-      refresh();
-    }
-  });
   document.getElementById("events").innerHTML = events.map(e =>
     `<div>${t(e.at)} [${esc(e.agent_id)}] ${esc(e.kind)} ${esc(e.detail)}</div>`).join("");
 }

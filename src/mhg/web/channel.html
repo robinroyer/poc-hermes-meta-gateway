@@ -34,7 +34,7 @@ $("f").onsubmit = async (e) => {
   try {
     const resp = await fetch("/api/channel/messages", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
     const data = await resp.json();
-    $("err").textContent = resp.ok ? `envoyé (agent ${esc(data.agent_state)})` : `refusé : ${esc(data.error)}`;
+    $("err").textContent = resp.ok ? `envoyé (agent ${data.agent_state})` : `refusé : ${data.error}`;
   } catch (e) {
     $("err").textContent = "Erreur réseau";
   }

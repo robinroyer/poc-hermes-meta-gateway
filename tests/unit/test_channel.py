@@ -71,7 +71,11 @@ async def test_input_validation(env):
     # Non-string text
     assert (await client.post("/api/channel/messages",
                               json={"bot_id": "bot-a", "user_id": "alice", "text": 123})).status == 400
-    # Non-dict body
+    # Non-dict body (array)
+    assert (await client.post("/api/channel/messages", json=[])).status == 400
+    # Non-dict body (string)
+    assert (await client.post("/api/channel/messages", json="x")).status == 400
+    # Malformed JSON
     resp = await client.post("/api/channel/messages", data=b"not json")
     assert resp.status == 400
     # Missing transcript params
