@@ -29,15 +29,19 @@
 <script>
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+const selection = () => `${$("bot").value}|${$("user").value}`;
 async function refresh() {
+  const asked = selection();
   const q = new URLSearchParams({bot_id: $("bot").value, user_id: $("user").value});
   try {
     const resp = await fetch(`/api/channel/transcript?${q}`);
     const data = await resp.json();
+    if (asked !== selection()) return;
     const {messages} = data;
     $("chat").innerHTML = messages.map(m =>
       `<div class="msg ${esc(m.sender)}">${esc(m.sender === "user" ? $("user").value : $("bot").value)} : ${esc(m.text)}</div>`).join("");
   } catch (e) {
+    if (asked !== selection()) return;
     $("chat").innerHTML = "<div style='color:red'>Erreur de chargement</div>";
   }
 }
@@ -59,11 +63,16 @@ const when = (iso) => iso ? new Date(iso).toLocaleString() : "—";
 const lastFire = (c) => c.last_fire_at ? `${when(c.last_fire_at)} (${cell(c.last_status)})` : "—";
 const cronQuery = () => new URLSearchParams({bot_id: $("bot").value, user_id: $("user").value});
 let cronPending = false;
+let cronsRefusedFor = null;  // selection the owner check refused: stop polling it
 async function refreshCrons() {
+  const asked = selection();
+  if (asked === cronsRefusedFor) return;
   try {
     const resp = await fetch(`/api/channel/crons?${cronQuery()}`);
     const data = await resp.json();
+    if (asked !== selection()) return;
     if (!resp.ok) {
+      if (resp.status === 403) cronsRefusedFor = asked;
       $("cronErr").textContent = `refusé : ${data.error}`;
       $("crons").innerHTML = "";
       return;
@@ -74,7 +83,7 @@ async function refreshCrons() {
       <td><button data-job="${esc(c.job_id)}">supprimer</button></td></tr>`).join("") ||
       `<tr><td colspan="5">aucun cron</td></tr>`;
   } catch (e) {
-    $("cronErr").textContent = "Erreur réseau";
+    if (asked === selection()) $("cronErr").textContent = "Erreur réseau";
   }
 }
 async function changeCrons(request, done) {
@@ -108,7 +117,7 @@ $("crons").addEventListener("click", (e) => {
   changeCrons(() => fetch(`/api/channel/crons/${encodeURIComponent(job)}?${cronQuery()}`,
                           {method: "DELETE", headers: {"Content-Type": "application/json"}}), () => {});
 });
-["user", "bot"].forEach(id => $(id).onchange = () => { refresh(); refreshCrons(); });
+["user", "bot"].forEach(id => $(id).onchange = () => { cronsRefusedFor = null; refresh(); refreshCrons(); });
 setInterval(refresh, 1000); refresh();
 setInterval(refreshCrons, 3000); refreshCrons();
 </script></body></html>
