@@ -1,0 +1,18 @@
+model:
+  provider: custom
+  base_url: http://mhg-fake-llm:8000/v1
+  default: ${agent_id}
+  api_key: fake
+  context_length: 128000
+nous:
+  keepalive_interval_seconds: 0
+gateway:
+  scale_to_zero:
+    idle_timeout_minutes: ${idle_minutes}
+cron:
+  provider: chronos
+  chronos:
+    portal_url: ${portal_url}
+    callback_url: http://127.0.0.1:${api_port}
+    expected_audience: agent:${agent_id}
+    nas_jwks_url: ${portal_url}/.well-known/jwks.json

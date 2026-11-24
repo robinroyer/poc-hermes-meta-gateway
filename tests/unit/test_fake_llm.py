@@ -1,0 +1,24 @@
+import json
+
+from fake_llm.server import build_app
+
+
+async def test_streams_a_reply_naming_the_model(aiohttp_client):
+    client = await aiohttp_client(build_app())
+    body = {"model": "agent-b", "stream": True,
+            "messages": [{"role": "system", "content": "x"},
+                         {"role": "user", "content": [{"type": "text", "text": "bonjour"}]}]}
+    resp = await client.post("/v1/chat/completions", json=body)
+    chunks = [json.loads(line[6:]) for line in (await resp.text()).splitlines()
+              if line.startswith("data: ") and line != "data: [DONE]"]
+    text = "".join(c["choices"][0]["delta"].get("content") or "" for c in chunks)
+    assert text == "[agent-b] reçu : bonjour"
+    assert chunks[-1]["choices"][0]["finish_reason"] == "stop"
+
+
+async def test_non_streaming_and_models(aiohttp_client):
+    client = await aiohttp_client(build_app())
+    resp = await client.post("/v1/chat/completions",
+                             json={"model": "agent-a", "messages": [{"role": "user", "content": "yo"}]})
+    assert (await resp.json())["choices"][0]["message"]["content"] == "[agent-a] reçu : yo"
+    assert (await client.get("/v1/models")).status == 200
