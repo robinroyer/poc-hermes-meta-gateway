@@ -1,0 +1,188 @@
+"""Relay connector side (Hermes relay-connector-contract v1), one WS session per agent.
+
+Inbound is delivered live when the agent's session is live; otherwise it is buffered and
+replayed in order, ack-gated, after the next handshake."""
+
+from __future__ import annotations
+
+import json
+import logging
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Protocol
+
+from aiohttp import WSMsgType, web
+
+from mhg.lifecycle import Lifecycle
+from mhg.registry import AgentRuntime, BufferedEvent, Registry, State
+from mhg.relay_auth import verify_upgrade_token
+
+logger = logging.getLogger(__name__)
+
+DESCRIPTOR = {
+    "contract_version": 1,
+    "platform": "telegram",
+    "label": "Stub",
+    "max_message_length": 4096,
+    "supports_draft_streaming": False,
+    "supports_edit": False,
+    "supports_threads": False,
+    "markdown_dialect": "plain",
+    "len_unit": "chars",
+    "supported_ops": ["send", "typing", "get_chat_info"],
+}
+
+CLOSE_UNAUTHORIZED = 4401
+CLOSE_WRONG_BOT = 4403
+
+
+class OutboundSink(Protocol):
+    def handle_outbound(self, agent: AgentRuntime, action: dict) -> dict: ...
+
+
+@dataclass
+class _Session:
+    agent: AgentRuntime
+    ws: web.WebSocketResponse
+    live: bool = False
+    in_flight: str | None = None  # bufferId awaiting its inbound_ack
+
+
+async def _send(ws: web.WebSocketResponse, frame: dict) -> None:
+    await ws.send_str(json.dumps(frame) + "\n")
+
+
+class RelayHub:
+    def __init__(
+        self,
+        registry: Registry,
+        lifecycle: Lifecycle,
+        sink: OutboundSink,
+        secret_for: Callable[[str], str | None],
+    ) -> None:
+        self._registry = registry
+        self._lifecycle = lifecycle
+        self._sink = sink
+        self._secret_for = secret_for
+        self._sessions: dict[str, _Session] = {}
+        self._handlers = {
+            "hello": self._on_hello,
+            "outbound": self._on_outbound,
+            "going_idle": self._on_going_idle,
+            "inbound_ack": self._on_inbound_ack,
+            "interrupt": self._on_interrupt,
+        }
+
+    def add_routes(self, app: web.Application) -> None:
+        app.router.add_get("/relay", self._handle_ws)
+        app.router.add_post("/relay/policy", self._accept_policy)
+
+    def is_connected(self, agent_id: str) -> bool:
+        return agent_id in self._sessions
+
+    async def deliver(self, agent: AgentRuntime, event: dict) -> None:
+        self._registry.touch(agent)
+        session = self._sessions.get(agent.id)
+        if session and session.live:
+            await _send(session.ws, {"type": "inbound", "event": event})
+            return
+        agent.buffer.append(BufferedEvent(uuid.uuid4().hex, event))
+        self._registry.log(agent.id, "buffered", f"{len(agent.buffer)} pending")
+        self._lifecycle.ensure_awake(agent, "message")
+
+    async def _accept_policy(self, request: web.Request) -> web.Response:
+        return web.json_response({"ok": True})
+
+    async def _handle_ws(self, request: web.Request) -> web.WebSocketResponse:
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        agent = self._authenticate(request)
+        if agent is None:
+            await ws.close(code=CLOSE_UNAUTHORIZED, message=b"unauthorized")
+            return ws
+        session = await self._open_session(agent, ws)
+        try:
+            async for message in ws:
+                if message.type == WSMsgType.TEXT:
+                    await self._on_text(session, message.data)
+        finally:
+            self._close_session(session)
+        return ws
+
+    def _authenticate(self, request: web.Request) -> AgentRuntime | None:
+        header = request.headers.get("Authorization", "")
+        token = header.removeprefix("Bearer ").strip()
+        agent_id = verify_upgrade_token(token, self._secret_for) if token else None
+        return self._registry.find(agent_id) if agent_id else None
+
+    async def _open_session(self, agent: AgentRuntime, ws: web.WebSocketResponse) -> _Session:
+        previous = self._sessions.get(agent.id)
+        session = _Session(agent, ws)
+        self._sessions[agent.id] = session
+        if previous:
+            await previous.ws.close()
+        return session
+
+    def _close_session(self, session: _Session) -> None:
+        agent = session.agent
+        if self._sessions.get(agent.id) is not session:
+            return
+        del self._sessions[agent.id]
+        if agent.state in (State.RUNNING, State.STARTING):
+            self._registry.set_state(agent, State.STARTING, "relay socket closed")
+
+    async def _on_text(self, session: _Session, data: str) -> None:
+        for line in data.splitlines():
+            if not line.strip():
+                continue
+            try:
+                frame = json.loads(line)
+            except json.JSONDecodeError:
+                logger.warning("relay: malformed frame from %s", session.agent.id)
+                continue
+            handler = self._handlers.get(frame.get("type"))
+            if handler:
+                await handler(session, frame)
+
+    async def _on_hello(self, session: _Session, frame: dict) -> None:
+        agent = session.agent
+        if frame.get("botId") != agent.config.bot_id:
+            self._registry.log(agent.id, "error", f"hello for foreign bot {frame.get('botId')}")
+            await session.ws.close(code=CLOSE_WRONG_BOT, message=b"bot mismatch")
+            return
+        await _send(session.ws, {"type": "descriptor", "descriptor": DESCRIPTOR})
+        self._registry.log(agent.id, "relay", "handshake")
+        await self._drain_next(session)
+
+    async def _drain_next(self, session: _Session) -> None:
+        agent = session.agent
+        if not agent.buffer:
+            session.live, session.in_flight = True, None
+            self._registry.set_state(agent, State.RUNNING, "relay connected")
+            return
+        head = agent.buffer[0]
+        session.in_flight = head.buffer_id
+        await _send(session.ws, {"type": "inbound", "event": head.event, "bufferId": head.buffer_id})
+
+    async def _on_inbound_ack(self, session: _Session, frame: dict) -> None:
+        if session.in_flight is None or frame.get("bufferId") != session.in_flight:
+            return
+        session.agent.buffer.pop(0)
+        self._registry.log(session.agent.id, "drained", frame["bufferId"][:8])
+        await self._drain_next(session)
+
+    async def _on_outbound(self, session: _Session, frame: dict) -> None:
+        self._registry.touch(session.agent)
+        result = self._sink.handle_outbound(session.agent, frame.get("action") or {})
+        await _send(session.ws, {
+            "type": "outbound_result", "requestId": frame.get("requestId"), "result": result,
+        })
+
+    async def _on_going_idle(self, session: _Session, frame: dict) -> None:
+        session.live = False
+        self._registry.set_state(session.agent, State.DRAINING, "going_idle")
+        await _send(session.ws, {"type": "going_idle_ack"})
+
+    async def _on_interrupt(self, session: _Session, frame: dict) -> None:
+        self._registry.log(session.agent.id, "interrupt", str(frame.get("session_key")))
