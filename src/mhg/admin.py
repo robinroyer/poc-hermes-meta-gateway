@@ -7,6 +7,7 @@ from pathlib import Path
 
 from aiohttp import web
 
+from mhg.chronos import ArmedJob, cron_view
 from mhg.http_guards import require_json_content_type
 from mhg.lifecycle import Lifecycle
 from mhg.machines.base import MachineDriver
@@ -22,7 +23,7 @@ def add_admin_routes(
     lifecycle: Lifecycle,
     relay: RelayHub,
     driver: MachineDriver,
-    armed_for: Callable[[str], Sequence],
+    all_jobs: Callable[[], Sequence[ArmedJob]],
 ) -> None:
     async def agent_row(agent: AgentRuntime) -> dict:
         return {
@@ -33,14 +34,19 @@ def add_admin_routes(
             "machine": str(await driver.status(agent.id)),
             "connected": relay.is_connected(agent.id),
             "buffered": len(agent.buffer),
-            "armed": [{"job_id": j.job_id, "fire_at": j.fire_at.isoformat()} for j in armed_for(agent.id)],
             "last_activity": agent.last_activity,
         }
+
+    def cron_row(job: ArmedJob) -> dict:
+        agent = registry.get(job.agent_id)
+        return {"agent_id": agent.id, "owner": agent.config.owner, "bot_id": agent.config.bot_id,
+                **cron_view(job)}
 
     async def state(_: web.Request) -> web.Response:
         agents = [await agent_row(agent) for agent in registry.all()]
         events = [vars(e) for e in reversed(registry.events)]
-        return web.json_response({"agents": agents, "events": events})
+        crons = [cron_row(job) for job in all_jobs()]
+        return web.json_response({"agents": agents, "crons": crons, "events": events})
 
     async def wake(request: web.Request) -> web.Response:
         require_json_content_type(request)

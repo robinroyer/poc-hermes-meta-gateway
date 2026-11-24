@@ -47,6 +47,10 @@ def agents() -> dict[str, dict]:
     return {a["id"]: a for a in call("GET", "/api/admin/state")[1]["agents"]}
 
 
+def crons() -> list[dict]:
+    return call("GET", "/api/admin/state")[1]["crons"]
+
+
 def events_since(agent_id: str, since: float, kind: str) -> list[dict]:
     """Newest first, as served by the admin API."""
     return [e for e in call("GET", "/api/admin/state")[1]["events"]
@@ -184,7 +188,8 @@ def test_4_message_wakes_only_its_agent_and_is_delivered_once(fleet):
 def test_5_cron_wakes_only_its_agent_and_delivers(fleet):
     subprocess.run([sys.executable, "scripts/cron_demo.py", "agent-c", "--schedule", "every 3m"],
                    cwd=ROOT, check=True)
-    armed = wait_until(lambda: agents()["agent-c"]["armed"], 60, "cron armed on agent-c")
+    armed = wait_until(lambda: [c for c in crons() if c["agent_id"] == "agent-c"], 60,
+                       "cron armed on agent-c")
     wait_until(lambda: agents()["agent-c"]["state"] == "suspended", 300, "agent-c asleep before fire")
     since = time.time()
     before = len(replies("bot-c", "carol"))

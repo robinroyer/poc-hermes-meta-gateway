@@ -9,13 +9,32 @@
 </style></head><body>
 <h1>Agents <small><a href="/channel">canal</a></small></h1>
 <table><thead><tr><th>agent</th><th>bot</th><th>propriétaire</th><th>état</th><th>machine</th>
-<th>relay</th><th>en attente</th><th>crons armés</th><th>dernière activité</th><th></th></tr></thead>
+<th>relay</th><th>en attente</th><th>dernière activité</th><th></th></tr></thead>
 <tbody id="agents"></tbody></table>
-<h2>Événements</h2><div id="events"></div>
+<h2>Crons</h2>
+<table><thead><tr><th>agent</th><th>propriétaire</th><th>nom</th><th>planning</th>
+<th>prochain déclenchement</th><th>dernier déclenchement</th><th>job id</th></tr></thead>
+<tbody id="crons"></tbody></table>
+<h2>Événements <select id="category">
+ <option value="">tous</option><option value="channel">channel</option><option value="idle">idle</option>
+ <option value="relay">relay</option><option value="cron">cron</option>
+ <option value="state,wake">état/réveil</option><option value="error">error</option></select></h2>
+<div id="events"></div>
 <script>
 const t = (s) => s ? new Date(s * 1000).toLocaleTimeString() : "—";
+const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
-document.getElementById("agents").addEventListener("click", async (e) => {
+let allEvents = [];
+const inCategory = (kind, category) => !category || category.split(",").some(c => kind === c || kind.startsWith(c + "."));
+const renderEvents = () => {
+  $("events").innerHTML = allEvents.filter(e => inCategory(e.kind, $("category").value)).map(e =>
+    `<div>${t(e.at)} [${esc(e.agent_id)}] <b>${esc(e.kind)}</b> ${esc(e.detail)}</div>`).join("");
+};
+const cell = (v) => v == null ? "—" : esc(v);
+const when = (iso) => iso ? new Date(iso).toLocaleString() : "—";
+const lastFire = (c) => c.last_fire_at ? `${when(c.last_fire_at)} (${cell(c.last_status)})` : "—";
+$("category").addEventListener("change", renderEvents);
+$("agents").addEventListener("click", async (e) => {
   if (e.target.tagName === "BUTTON") {
     const id = e.target.getAttribute("data-id");
     await fetch(`/api/admin/agents/${id}/wake`, {method: "POST", headers: {"Content-Type": "application/json"}});
@@ -23,14 +42,17 @@ document.getElementById("agents").addEventListener("click", async (e) => {
   }
 });
 async function refresh() {
-  const {agents, events} = await (await fetch("/api/admin/state")).json();
-  document.getElementById("agents").innerHTML = agents.map(a => `<tr class="${esc(a.state)}">
+  const {agents, crons, events} = await (await fetch("/api/admin/state")).json();
+  $("agents").innerHTML = agents.map(a => `<tr class="${esc(a.state)}">
     <td>${esc(a.id)}</td><td>${esc(a.bot_id)}</td><td>${esc(a.owner)}</td><td><b>${esc(a.state)}</b></td><td>${esc(a.machine)}</td>
     <td>${a.connected ? "connecté" : "—"}</td><td>${a.buffered}</td>
-    <td>${a.armed.map(j => `${esc(j.job_id)} @ ${new Date(j.fire_at).toLocaleTimeString()}`).join("<br>") || "—"}</td>
     <td>${t(a.last_activity)}</td><td><button data-id="${esc(a.id)}">réveiller</button></td></tr>`).join("");
-  document.getElementById("events").innerHTML = events.map(e =>
-    `<div>${t(e.at)} [${esc(e.agent_id)}] ${esc(e.kind)} ${esc(e.detail)}</div>`).join("");
+  $("crons").innerHTML = crons.map(c => `<tr><td>${esc(c.agent_id)}</td><td>${esc(c.owner)}</td>
+    <td>${cell(c.name)}</td><td>${cell(c.schedule)}</td><td>${when(c.fire_at)}</td>
+    <td>${lastFire(c)}</td><td>${esc(c.job_id)}</td></tr>`).join("") ||
+    `<tr><td colspan="7">aucun cron armé</td></tr>`;
+  allEvents = events;
+  renderEvents();
 }
 setInterval(refresh, 1000); refresh();
 </script></body></html>

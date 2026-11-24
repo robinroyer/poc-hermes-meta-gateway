@@ -72,8 +72,9 @@ uv run python scripts/fleet.py up             # terminal 2: fake LLM + 3 Hermes 
 ```
 
 - Open `http://localhost:18080/channel` to chat as alice, bob or carol with any bot (the UI
-  shows refusals inline), and `http://localhost:18080/admin` to watch states, buffers, armed
-  crons and events.
+  shows refusals inline; its owner can also list, add and delete the agent's crons there) and
+  `http://localhost:18080/admin` to watch states, buffers, all crons and categorised events
+  (`channel.*`, `idle.*`, `relay.*`, `cron.*`, `state`, `wake`, `error`).
 - With the default `--idle-minutes 0.5`, an idle agent is suspended about a minute after its
   last activity.
 - Create a demo cron on one agent (wakes it, then runs `hermes cron create` inside it):

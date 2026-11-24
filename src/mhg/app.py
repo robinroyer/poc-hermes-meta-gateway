@@ -82,7 +82,7 @@ def build_http_app(settings: Settings, services: Services) -> web.Application:
     services.channel.add_routes(app)
     services.channel_crons.add_routes(app)
     add_admin_routes(app, services.registry, services.lifecycle, services.relay,
-                     services.driver, services.chronos.armed_for)
+                     services.driver, services.chronos.all_jobs)
     return app
 
 
