@@ -23,17 +23,24 @@ pytestmark = pytest.mark.e2e
 ROOT = Path(__file__).resolve().parents[2]
 STATE_DIR = ROOT / ".mhg"
 GATEWAY_LOG = STATE_DIR / "e2e-gateway.log"
-# The gateway's persisted cron catalogue: it refers to jobs of the agents' homes, which
-# fleet.py down deletes, so every run starts and ends without one.
-CRON_CATALOGUE = STATE_DIR / "chronos.json"
 # A wake less than ~60 s after a pause still waits for the rest of Hermes' relay re-dial
 # hold (README, "Scale-to-zero and docker pause"). Latency scenarios let it expire first.
 REDIAL_HOLD_S = 60
 
 
 @cache
+def settings():
+    return load_settings(ROOT / "agents.yaml", STATE_DIR)
+
+
 def api_base() -> str:
-    return f"http://localhost:{load_settings(ROOT / 'agents.yaml', STATE_DIR).http_port}"
+    return f"http://localhost:{settings().http_port}"
+
+
+def forget_cron_catalogue() -> None:
+    """The catalogue lists jobs of the agents' homes that fleet.py down deletes, so every
+    run starts and ends without one (the gateway may rewrite it until it is stopped)."""
+    settings().chronos_store.unlink(missing_ok=True)
 
 
 def call(method: str, path: str, body: dict | None = None) -> tuple[int, dict]:
@@ -131,7 +138,7 @@ def start_gateway(log) -> subprocess.Popen:
 @pytest.fixture(scope="module")
 def fleet():
     STATE_DIR.mkdir(exist_ok=True)
-    CRON_CATALOGUE.unlink(missing_ok=True)
+    forget_cron_catalogue()
     with GATEWAY_LOG.open("w") as log:
         gateway = None
         try:
@@ -143,7 +150,7 @@ def fleet():
             subprocess.run([sys.executable, "scripts/fleet.py", "down"], cwd=ROOT, check=False)
             if gateway is not None:
                 stop_gateway(gateway)
-            CRON_CATALOGUE.unlink(missing_ok=True)
+            forget_cron_catalogue()
 
 
 def test_1_all_agents_connect(fleet):

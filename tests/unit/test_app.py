@@ -127,7 +127,7 @@ def free_port() -> int:
         return probe.getsockname()[1]
 
 
-async def test_catalogue_is_restored_only_once_the_listeners_are_up(tmp_path, monkeypatch):
+async def test_catalogue_is_restored_before_the_listeners_start(tmp_path, monkeypatch):
     s = Settings(agents=settings(tmp_path).agents, master_key=b"m" * 32, state_dir=tmp_path,
                  http_port=free_port(), https_port=free_port())
     listening_at_restore = {}
@@ -145,7 +145,7 @@ async def test_catalogue_is_restored_only_once_the_listeners_are_up(tmp_path, mo
             await asyncio.sleep(0.05)
     gateway.cancel()
     await asyncio.gather(gateway, return_exceptions=True)
-    assert listening_at_restore == {"http": True, "https": True, "done": True}
+    assert listening_at_restore == {"http": False, "https": False, "done": True}
 
 
 async def test_channel_cron_routes_are_served_by_the_http_app(aiohttp_client, tmp_path):

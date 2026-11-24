@@ -40,6 +40,10 @@ class Settings:
     def portal_url(self) -> str:
         return f"http://{self.public_host}:{self.http_port}"
 
+    @property
+    def chronos_store(self) -> Path:
+        return self.state_dir / "chronos.json"
+
 
 def derive_secret(master_key: bytes, agent_id: str, purpose: str) -> str:
     return hmac.new(master_key, f"{purpose}:{agent_id}".encode(), hashlib.sha256).hexdigest()

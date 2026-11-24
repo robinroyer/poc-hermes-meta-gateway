@@ -5,6 +5,7 @@ from pathlib import Path
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+import fleet
 from fleet import agent_env, render_home
 from mhg.config import NOUS, RELAY, WAKE, AgentConfig, Settings
 
@@ -30,3 +31,15 @@ def test_render_home_and_env(tmp_path):
     assert settings.secret("agent-a", WAKE) in env["GATEWAY_RELAY_WAKE_URL"]
     assert env["TELEGRAM_HOME_CHANNEL"] == "alice"
     assert json.loads(env["GATEWAY_RELAY_BOT_IDS"]) == {"telegram": {"botId": "bot-a"}}
+
+
+def test_down_removes_the_homes_and_the_cron_catalogue_that_lists_their_jobs(tmp_path, monkeypatch):
+    settings = Settings(agents=(AgentConfig("agent-a", "bot-a", "alice", 18641),),
+                        master_key=b"m" * 32, state_dir=tmp_path)
+    (tmp_path / "agents" / "agent-a").mkdir(parents=True)
+    settings.chronos_store.write_text("[]")
+    monkeypatch.setattr(fleet, "_remove", lambda client, name: None)
+    monkeypatch.setattr(fleet.docker, "from_env", lambda: None)
+    fleet.down(settings)
+    assert not settings.chronos_store.exists() and not (tmp_path / "agents").exists()
+    fleet.down(settings)  # nothing left to delete is not an error

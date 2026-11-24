@@ -109,6 +109,7 @@ def down(settings: Settings) -> None:
     for name in [LLM_NAME, *(container_name(a.id) for a in settings.agents)]:
         _remove(client, name)
     shutil.rmtree(settings.state_dir / "agents", ignore_errors=True)
+    settings.chronos_store.unlink(missing_ok=True)  # it lists the jobs of the homes just removed
 
 
 def main() -> None:

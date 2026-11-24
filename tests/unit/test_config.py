@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from mhg.config import NOUS, RELAY, derive_secret, load_settings
+from mhg.config import NOUS, RELAY, Settings, derive_secret, load_settings
 
 
 def test_load_settings_reads_agents_and_creates_master_key(tmp_path: Path):
@@ -31,3 +31,8 @@ def test_gateway_ports_come_from_the_optional_gateway_section(tmp_path: Path):
 
     assert (configured.http_port, configured.https_port) == (18080, 18443)
     assert (defaults.http_port, defaults.https_port) == (8080, 8443)
+
+
+def test_the_cron_catalogue_lives_in_the_state_dir(tmp_path: Path):
+    settings = Settings(agents=(), master_key=b"m", state_dir=tmp_path)
+    assert settings.chronos_store == tmp_path / "chronos.json"

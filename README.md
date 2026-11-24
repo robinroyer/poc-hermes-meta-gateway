@@ -89,10 +89,9 @@ uv run python scripts/fleet.py up             # terminal 2: fake LLM + 3 Hermes 
   ```
   At each fire, carol receives `Cronjob Response: bonjour-carol ... [agent-c] reçu : Dis
   bonjour à carol` in her chat with `bot-c`, even if agent-c was asleep.
-- Tear down: `uv run python scripts/fleet.py down` (removes the `mhg-*` containers and the
-  agents' homes), then stop the gateway. Delete `.mhg/chronos.json` too before starting a
-  fresh fleet: it lists the jobs of the homes that were just removed, and the gateway would
-  re-arm and fire them.
+- Tear down: stop the gateway first, then `uv run python scripts/fleet.py down` (removes the
+  `mhg-*` containers, the agents' homes and `.mhg/chronos.json`, which lists the jobs of
+  those homes: a gateway still running would rewrite it).
 
 ## Cron management
 
@@ -190,8 +189,9 @@ and after the run. Scenarios, in order:
 
 ## POC limits
 
-- **In-memory state.** Buffers, transcripts and events are lost when the gateway restarts:
-  restart the fleet along with it. Only the cron catalogue (`.mhg/chronos.json`) survives.
+- **In-memory state.** Buffers, transcripts and events are lost when the gateway restarts.
+  The cron catalogue (`.mhg/chronos.json`) survives it, as long as the agents' homes are
+  kept (no `fleet.py down`).
 - **No real platforms.** The stub channel pretends to be Telegram on the relay.
 - **The stub user identity is asserted by the UI.** Whoever calls the channel API chooses
   `user_id`; the owner check only proves routing, not authentication.

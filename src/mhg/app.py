@@ -68,7 +68,7 @@ def build_services(
         registry, lifecycle, JwtSigner.load_or_create(settings.state_dir / "jwt.pem"),
         portal_url=settings.portal_url,
         agent_for_token=lambda token: registry.find(agent_by_token.get(token, "")),
-        http_post=http_post, jobs=jobs, store_path=settings.state_dir / "chronos.json",
+        http_post=http_post, jobs=jobs, store_path=settings.chronos_store,
     )
     channel = ChannelService(registry, relay, transcripts)
     channel_crons = ChannelCrons(registry, lifecycle, chronos, jobs)
@@ -106,6 +106,7 @@ async def serve(settings: Settings, driver: MachineDriver, host: str = DEFAULT_H
     async with aiohttp.ClientSession() as session:
         services = build_services(settings, driver, _json_poster(session), lambda: session)
         await services.lifecycle.sync_from_machines()
+        services.chronos.restore()  # a past-due fire waits for its agent, which needs the listeners
         runners = []
         for app, port, ssl_context in (
             (build_http_app(settings, services), settings.http_port, None),
@@ -115,7 +116,6 @@ async def serve(settings: Settings, driver: MachineDriver, host: str = DEFAULT_H
             await runner.setup()
             await web.TCPSite(runner, host, port, ssl_context=ssl_context).start()
             runners.append(runner)
-        services.chronos.restore()  # past-due jobs fire at once: the JWKS must be reachable
         logger.info("meta gateway up: http://localhost:%s/admin", settings.http_port)
         try:
             await asyncio.Event().wait()
