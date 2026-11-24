@@ -9,6 +9,8 @@ import uuid
 from aiohttp import web
 
 MAX_ECHO = 300
+# Hermes adds ephemeral paragraphs like "[System note: ...]" to the user turn sent to the LLM.
+HERMES_NOTE_PREFIXES = ("[System note:", "[Runtime note:")
 
 
 def _text_of(content) -> str:
@@ -17,9 +19,15 @@ def _text_of(content) -> str:
     return str(content or "")
 
 
+def _without_hermes_notes(text: str) -> str:
+    paragraphs = text.split("\n\n")
+    kept = [p for p in paragraphs if not p.lstrip().startswith(HERMES_NOTE_PREFIXES)]
+    return "\n\n".join(kept)
+
+
 def reply_for(body: dict) -> str:
     users = [m for m in body.get("messages", []) if m.get("role") == "user"]
-    last = _text_of(users[-1]["content"]) if users else ""
+    last = _without_hermes_notes(_text_of(users[-1]["content"])) if users else ""
     return f"[{body.get('model', '?')}] reçu : {last.strip()[:MAX_ECHO]}"
 
 

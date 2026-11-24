@@ -1,6 +1,6 @@
 import json
 
-from fake_llm.server import build_app
+from fake_llm.server import build_app, reply_for
 
 
 async def test_streams_a_reply_naming_the_model(aiohttp_client):
@@ -22,3 +22,10 @@ async def test_non_streaming_and_models(aiohttp_client):
                              json={"model": "agent-a", "messages": [{"role": "user", "content": "yo"}]})
     assert (await resp.json())["choices"][0]["message"]["content"] == "[agent-a] reçu : yo"
     assert (await client.get("/v1/models")).status == 200
+
+
+def test_echo_ignores_notes_hermes_injects_into_the_user_turn():
+    text = ("[System note: The previous turn was interrupted.]\n\nbonjour\n\n"
+            "[System note: This is the user's very first message ever.\nMore.]")
+    body = {"model": "agent-a", "messages": [{"role": "user", "content": text}]}
+    assert reply_for(body) == "[agent-a] reçu : bonjour"

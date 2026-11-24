@@ -19,10 +19,13 @@ from mhg.tls import ensure_tls
 ROOT = Path(__file__).resolve().parents[1]
 TEMPLATES = ROOT / "deploy" / "templates"
 HERMES_IMAGE = "nousresearch/hermes-agent:v0.23.4"
-HERMES_API_PORT = 8642
 LLM_IMAGE = LLM_NAME = "mhg-fake-llm"
-NETWORK = "mhg"
+LLM_PORT = 18000
 CA_BUNDLE_IN_CONTAINER = "/opt/mhg/ca-bundle.pem"
+# Hermes runs on the host network: the host firewall drops bridge->host traffic to the
+# gateway, while loopback is always allowed. host.docker.internal is pinned to loopback
+# so URLs and the TLS certificate stay the same.
+LOOPBACK = "127.0.0.1"
 
 
 def render_home(settings: Settings, agent: AgentConfig, idle_minutes: float) -> Path:
@@ -30,6 +33,7 @@ def render_home(settings: Settings, agent: AgentConfig, idle_minutes: float) -> 
     home.mkdir(parents=True, exist_ok=True)
     values = {
         "agent_id": agent.id, "api_port": agent.api_port, "idle_minutes": idle_minutes,
+        "llm_url": f"http://{LOOPBACK}:{LLM_PORT}/v1",
         "portal_url": settings.portal_url, "nous_token": settings.secret(agent.id, NOUS),
     }
     for name in ("config.yaml", "auth.json"):
@@ -47,11 +51,14 @@ def agent_env(settings: Settings, agent: AgentConfig) -> dict[str, str]:
         "GATEWAY_RELAY_SECRET": settings.secret(agent.id, RELAY),
         "GATEWAY_RELAY_PLATFORMS": "telegram",
         "GATEWAY_RELAY_BOT_IDS": json.dumps({"telegram": {"botId": agent.bot_id}}),
+        # The owner's DM is the home channel: cron results land there, no /sethome prompt.
+        "TELEGRAM_HOME_CHANNEL": agent.owner,
         "HERMES_SCALE_TO_ZERO": "1",
         "GATEWAY_RELAY_SLEEP_URL": f"{https}/sleep/{agent.id}?token={wake_token}",
         "GATEWAY_RELAY_WAKE_URL": f"{https}/wake/{agent.id}?token={wake_token}",
         "API_SERVER_KEY": settings.secret(agent.id, API),
-        "API_SERVER_HOST": "0.0.0.0",
+        "API_SERVER_HOST": LOOPBACK,
+        "API_SERVER_PORT": str(agent.api_port),
         "SSL_CERT_FILE": CA_BUNDLE_IN_CONTAINER,
         # Hermes drops to its own user; remap it to ours so the bind-mounted home stays ours.
         "HERMES_UID": str(os.getuid()),
@@ -69,7 +76,8 @@ def _remove(client, name: str) -> None:
 def _start_fake_llm(client) -> None:
     client.images.build(path=str(ROOT / "fake_llm"), tag=LLM_IMAGE, rm=True)
     _remove(client, LLM_NAME)
-    client.containers.run(LLM_IMAGE, name=LLM_NAME, network=NETWORK, detach=True)
+    client.containers.run(LLM_IMAGE, name=LLM_NAME, detach=True,
+                          ports={"8000/tcp": (LOOPBACK, LLM_PORT)})
 
 
 def _start_agent(client, settings: Settings, agent: AgentConfig, idle_minutes: float,
@@ -79,9 +87,8 @@ def _start_agent(client, settings: Settings, agent: AgentConfig, idle_minutes: f
     _remove(client, name)
     client.containers.run(
         HERMES_IMAGE, ["gateway", "run"], name=name, detach=True,
-        network=NETWORK, environment=agent_env(settings, agent),
-        extra_hosts={"host.docker.internal": "host-gateway"},
-        ports={f"{HERMES_API_PORT}/tcp": ("127.0.0.1", agent.api_port)},
+        network_mode="host", environment=agent_env(settings, agent),
+        extra_hosts={settings.public_host: LOOPBACK},
         volumes={str(home.resolve()): {"bind": "/opt/data", "mode": "rw"},
                  str(ca_bundle.resolve()): {"bind": CA_BUNDLE_IN_CONTAINER, "mode": "ro"}},
     )
@@ -91,8 +98,6 @@ def _start_agent(client, settings: Settings, agent: AgentConfig, idle_minutes: f
 def up(settings: Settings, idle_minutes: float, only: str | None) -> None:
     client = docker.from_env()
     tls = ensure_tls(settings.state_dir)
-    if not client.networks.list(names=[NETWORK]):
-        client.networks.create(NETWORK, driver="bridge")
     _start_fake_llm(client)
     for agent in settings.agents:
         if not only or agent.id == only:
@@ -103,8 +108,6 @@ def down(settings: Settings) -> None:
     client = docker.from_env()
     for name in [LLM_NAME, *(container_name(a.id) for a in settings.agents)]:
         _remove(client, name)
-    for network in client.networks.list(names=[NETWORK]):
-        network.remove()
     shutil.rmtree(settings.state_dir / "agents", ignore_errors=True)
 
 
