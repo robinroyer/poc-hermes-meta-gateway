@@ -272,3 +272,19 @@ deploy/templates/{config.yaml.tmpl, auth.json.tmpl}   (string.Template)
 scripts/{fleet.py,cron_demo.py}
 tests/unit/…  tests/e2e/…
 ```
+
+## Implementation deviations (2026-11-24)
+
+What was built differs from this spec on these points (details and measurements in the
+README, "Hermes wiring notes"):
+
+- Gateway ports are 18080 (http) and 18443 (https), read from `agents.yaml`: 8080 is taken
+  on the target host.
+- Hermes runs on the host network (the host firewall drops bridge-to-host traffic). There is
+  no `mhg` Docker network; the fake LLM is published on `127.0.0.1:18000`; each agent's API
+  server binds `127.0.0.1` on its own `API_SERVER_PORT` from `agents.yaml`.
+- `/sleep` waits 2 s before re-checking for pending work and pausing, so Hermes' relay
+  re-dial hold expires while the container is frozen.
+- The gateway binds `127.0.0.1` by default (`--host` overrides it).
+- There is no force-suspend: the admin API only has `POST /api/admin/agents/{id}/wake`, and
+  the route list above mentioning `|suspend` is superseded.

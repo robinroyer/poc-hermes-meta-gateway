@@ -41,10 +41,11 @@ Against three real Hermes containers (`agent-a`/alice, `agent-b`/bob, `agent-c`/
  owner alice owner bob owner carol (OpenAI-compatible SSE, deterministic)
 ```
 
-Listeners (ports from the `gateway:` section of `agents.yaml`):
-- `http://0.0.0.0:18080`: UI pages (`/channel`, `/admin`), JSON API, relay WebSocket
+Listeners (ports from the `gateway:` section of `agents.yaml`, bound to loopback; use
+`--host` to change it):
+- `http://127.0.0.1:18080`: UI pages (`/channel`, `/admin`), JSON API, relay WebSocket
   `/relay`, Chronos NAS `/api/agent-cron/*`, JWKS.
-- `https://0.0.0.0:18443`: `/sleep/{agent}` and `/wake/{agent}` only (Hermes requires an
+- `https://127.0.0.1:18443`: `/sleep/{agent}` and `/wake/{agent}` only (Hermes requires an
   https sleep URL). The certificate is signed by a local CA generated under `.mhg/` on first
   run and mounted into each container as its CA bundle.
 
@@ -95,6 +96,7 @@ not subject to the re-dial hold described in the wiring notes.
 
 ```sh
 uv run pytest                  # unit suite: no Docker, fake driver and scripted fake Hermes
+uv run pytest -m docker        # Docker driver test: needs a local Docker daemon
 uv run pytest -m e2e -s -v     # end-to-end against the 3 real containers (~6 min)
 ```
 
@@ -117,9 +119,13 @@ the fleet itself, so stop any running gateway and fleet first. It always runs
 - **No real platforms.** The stub channel pretends to be Telegram on the relay.
 - **The stub user identity is asserted by the UI.** Whoever calls the channel API chooses
   `user_id`; the owner check only proves routing, not authentication.
-- **Trusted machine only.** The gateway binds `0.0.0.0` and its admin and channel APIs are
-  unauthenticated (anyone who can reach port 18080 can read transcripts, send messages as any
-  user and wake agents). Run it only on a trusted machine or pass `--host 127.0.0.1`.
+- **Trusted machine only.** The channel, admin and transcript APIs are unauthenticated and
+  trust any local caller. The gateway binds `127.0.0.1` by default, but the Hermes containers
+  share the host loopback (host networking), so an agent with tool access could call these
+  APIs itself: read another user's transcript, or post as another user. Cross-site POSTs from
+  a browser are mitigated (the JSON POST endpoints of the UI/API require
+  `Content-Type: application/json`, which a cross-site page cannot send without a CORS
+  preflight), but nothing protects against a local process. Run it only on a trusted machine.
 - **Hermes runs on the host network** (see below), so agents share the host's network
   namespace and need unique fixed ports.
 - **Wake shortly after a pause is slow.** An agent woken less than about 60 s after it was
