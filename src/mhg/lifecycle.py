@@ -33,6 +33,10 @@ class Lifecycle:
         self._suspend_settle_s = suspend_settle_s
         self._waking: dict[str, asyncio.Task] = {}
 
+    @property
+    def wake_timeout_s(self) -> float:
+        return self._wake_timeout_s
+
     async def sync_from_machines(self) -> None:
         for agent in self._registry.all():
             status = await self._driver.status(agent.id)

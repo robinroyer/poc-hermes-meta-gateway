@@ -14,6 +14,7 @@ from aiohttp import web
 
 from mhg.admin import add_admin_routes
 from mhg.channel import ChannelService
+from mhg.channel_crons import ChannelCrons
 from mhg.chronos import ChronosNas, HttpPost, JwtSigner
 from mhg.config import API, NOUS, RELAY, WAKE, Settings, load_settings
 from mhg.hermes_jobs import HermesJobsClient
@@ -43,6 +44,7 @@ class Services:
     relay: RelayHub
     chronos: ChronosNas
     channel: ChannelService
+    channel_crons: ChannelCrons
     transcripts: Transcripts
     driver: MachineDriver
     jobs: HermesJobsClient | None = None
@@ -69,7 +71,8 @@ def build_services(
         http_post=http_post, jobs=jobs, store_path=settings.state_dir / "chronos.json",
     )
     channel = ChannelService(registry, relay, transcripts)
-    return Services(registry, lifecycle, relay, chronos, channel, transcripts, driver, jobs)
+    channel_crons = ChannelCrons(registry, lifecycle, chronos, jobs)
+    return Services(registry, lifecycle, relay, chronos, channel, channel_crons, transcripts, driver, jobs)
 
 
 def build_http_app(settings: Settings, services: Services) -> web.Application:
@@ -77,6 +80,7 @@ def build_http_app(settings: Settings, services: Services) -> web.Application:
     services.relay.add_routes(app)
     services.chronos.add_routes(app)
     services.channel.add_routes(app)
+    services.channel_crons.add_routes(app)
     add_admin_routes(app, services.registry, services.lifecycle, services.relay,
                      services.driver, services.chronos.armed_for)
     return app

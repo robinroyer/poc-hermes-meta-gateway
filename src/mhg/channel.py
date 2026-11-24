@@ -6,8 +6,8 @@ from pathlib import Path
 
 from aiohttp import web
 
-from mhg.http_guards import require_json_content_type
-from mhg.registry import Registry
+from mhg.http_guards import json_error, read_json_object, string_fields
+from mhg.registry import AgentRuntime, Registry
 from mhg.relay import RelayHub
 from mhg.transcripts import Transcripts
 
@@ -31,22 +31,22 @@ def message_event(message_id: str, user_id: str, text: str) -> dict:
     }
 
 
+def authorize_owner(registry: Registry, bot_id: str, user_id: str, action: str) -> AgentRuntime:
+    """The agent behind `bot_id`, provided `user_id` owns it; raises the HTTP refusal otherwise."""
+    agent = registry.by_bot(bot_id)
+    if agent is None:
+        raise json_error(web.HTTPNotFound, f"unknown bot {bot_id}")
+    if user_id != agent.config.owner:
+        registry.log(agent.id, "channel.rejected", f"{user_id} is not the owner of {bot_id} ({action})")
+        raise json_error(web.HTTPForbidden, f"{user_id} n'est pas autorisé à parler à {bot_id}")
+    return agent
+
+
 class ChannelService:
     def __init__(self, registry: Registry, relay: RelayHub, transcripts: Transcripts) -> None:
         self._registry = registry
         self._relay = relay
         self._transcripts = transcripts
-
-    async def post_message(self, bot_id: str, user_id: str, text: str) -> tuple[int, dict]:
-        agent = self._registry.by_bot(bot_id)
-        if agent is None:
-            return 404, {"error": f"unknown bot {bot_id}"}
-        if user_id != agent.config.owner:
-            self._registry.log(agent.id, "channel.rejected", f"{user_id} is not the owner of {bot_id} (message)")
-            return 403, {"error": f"{user_id} n'est pas autorisé à parler à {bot_id}"}
-        message = self._transcripts.append(bot_id, user_id, "user", text)
-        await self._relay.deliver(agent, message_event(message.id, user_id, text))
-        return 202, {"message_id": message.id, "agent_state": str(agent.state)}
 
     def add_routes(self, app: web.Application) -> None:
         app.router.add_post("/api/channel/messages", self._post)
@@ -57,21 +57,11 @@ class ChannelService:
         return web.FileResponse(PAGE)
 
     async def _post(self, request: web.Request) -> web.Response:
-        require_json_content_type(request)
-        try:
-            body = await request.json()
-        except (ValueError, web.HTTPBadRequest):
-            return web.json_response({"error": "invalid JSON"}, status=400)
-        if not isinstance(body, dict):
-            return web.json_response({"error": "body must be an object"}, status=400)
-        try:
-            bot_id, user_id, text = body["bot_id"], body["user_id"], body["text"]
-        except KeyError as missing:
-            return web.json_response({"error": f"missing {missing}"}, status=400)
-        if not isinstance(bot_id, str) or not isinstance(user_id, str) or not isinstance(text, str):
-            return web.json_response({"error": "bot_id, user_id, and text must be strings"}, status=400)
-        status, payload = await self.post_message(bot_id, user_id, text)
-        return web.json_response(payload, status=status)
+        bot_id, user_id, text = string_fields(await read_json_object(request), "bot_id", "user_id", "text")
+        agent = authorize_owner(self._registry, bot_id, user_id, "message")
+        message = self._transcripts.append(bot_id, user_id, "user", text)
+        await self._relay.deliver(agent, message_event(message.id, user_id, text))
+        return web.json_response({"message_id": message.id, "agent_state": str(agent.state)}, status=202)
 
     async def _transcript(self, request: web.Request) -> web.Response:
         if "bot_id" not in request.query or "user_id" not in request.query:

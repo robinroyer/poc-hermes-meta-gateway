@@ -146,3 +146,11 @@ async def test_catalogue_is_restored_only_once_the_listeners_are_up(tmp_path, mo
     gateway.cancel()
     await asyncio.gather(gateway, return_exceptions=True)
     assert listening_at_restore == {"http": True, "https": True, "done": True}
+
+
+async def test_channel_cron_routes_are_served_by_the_http_app(aiohttp_client, tmp_path):
+    s = settings(tmp_path)
+    services = build_services(s, FakeDriver({}), no_post)
+    client = await aiohttp_client(build_http_app(s, services))
+    response = await client.get("/api/channel/crons?bot_id=bot-a&user_id=alice")
+    assert (response.status, await response.json()) == (200, {"crons": []})

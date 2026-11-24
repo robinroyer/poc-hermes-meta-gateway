@@ -141,6 +141,21 @@ def _job_to_row(job: ArmedJob) -> dict:
     }
 
 
+def cron_view(job: ArmedJob) -> dict:
+    """What the UIs show of a job; metadata fields are None until Hermes' answer is known."""
+    meta = job.meta
+    return {
+        "job_id": job.job_id,
+        "name": meta.name if meta else None,
+        "schedule": meta.schedule if meta else None,
+        "prompt": meta.prompt if meta else None,
+        "deliver": meta.deliver if meta else None,
+        "fire_at": job.fire_at_text,
+        "last_fire_at": job.last_fire_at,
+        "last_status": job.last_status,
+    }
+
+
 def _job_from_row(row: dict) -> ArmedJob:
     return ArmedJob(
         row["agent_id"], row["job_id"], _parse_fire_at(row["fire_at_text"]), row["schedule_id"],
