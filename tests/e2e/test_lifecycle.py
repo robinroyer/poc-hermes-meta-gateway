@@ -97,6 +97,15 @@ def gateway_answers() -> bool:
         return False
 
 
+def stop_gateway(gateway: subprocess.Popen) -> None:
+    gateway.terminate()
+    try:
+        gateway.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        gateway.kill()
+        gateway.wait()
+
+
 def start_gateway(log) -> subprocess.Popen:
     if gateway_answers():
         pytest.fail(f"something already answers on {api_base()}; stop it first")
@@ -105,6 +114,7 @@ def start_gateway(log) -> subprocess.Popen:
     deadline = time.time() + 30
     while not gateway_answers():
         if gateway.poll() is not None or time.time() > deadline:
+            stop_gateway(gateway)
             pytest.fail(f"meta gateway did not come up, see {GATEWAY_LOG}")
         time.sleep(0.5)
     return gateway
@@ -123,8 +133,7 @@ def fleet():
         finally:
             subprocess.run([sys.executable, "scripts/fleet.py", "down"], cwd=ROOT, check=False)
             if gateway is not None:
-                gateway.terminate()
-                gateway.wait(timeout=10)
+                stop_gateway(gateway)
 
 
 def test_1_all_agents_connect(fleet):
