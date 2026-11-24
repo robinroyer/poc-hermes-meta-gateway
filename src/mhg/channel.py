@@ -50,17 +50,29 @@ class ChannelService:
     def add_routes(self, app: web.Application) -> None:
         app.router.add_post("/api/channel/messages", self._post)
         app.router.add_get("/api/channel/transcript", self._transcript)
-        app.router.add_get("/channel", lambda _: web.FileResponse(PAGE))
+        app.router.add_get("/channel", self._channel)
+
+    async def _channel(self, _: web.Request) -> web.Response:
+        return web.FileResponse(PAGE)
 
     async def _post(self, request: web.Request) -> web.Response:
-        body = await request.json()
+        try:
+            body = await request.json()
+        except (ValueError, web.HTTPBadRequest):
+            return web.json_response({"error": "invalid JSON"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"error": "body must be an object"}, status=400)
         try:
             bot_id, user_id, text = body["bot_id"], body["user_id"], body["text"]
         except KeyError as missing:
             return web.json_response({"error": f"missing {missing}"}, status=400)
+        if not isinstance(bot_id, str) or not isinstance(user_id, str) or not isinstance(text, str):
+            return web.json_response({"error": "bot_id, user_id, and text must be strings"}, status=400)
         status, payload = await self.post_message(bot_id, user_id, text)
         return web.json_response(payload, status=status)
 
     async def _transcript(self, request: web.Request) -> web.Response:
+        if "bot_id" not in request.query or "user_id" not in request.query:
+            return web.json_response({"error": "missing bot_id or user_id"}, status=400)
         messages = self._transcripts.get(request.query["bot_id"], request.query["user_id"])
         return web.json_response({"messages": [vars(m) for m in messages]})

@@ -58,3 +58,23 @@ async def test_unknown_bot_and_bad_body(env):
     assert (await client.post("/api/channel/messages",
                               json={"bot_id": "bot-z", "user_id": "x", "text": "t"})).status == 404
     assert (await client.post("/api/channel/messages", json={"bot_id": "bot-a"})).status == 400
+
+
+async def test_input_validation(env):
+    _, _, client = env
+    # Non-string bot_id
+    assert (await client.post("/api/channel/messages",
+                              json={"bot_id": 123, "user_id": "alice", "text": "t"})).status == 400
+    # Non-string user_id
+    assert (await client.post("/api/channel/messages",
+                              json={"bot_id": "bot-a", "user_id": 123, "text": "t"})).status == 400
+    # Non-string text
+    assert (await client.post("/api/channel/messages",
+                              json={"bot_id": "bot-a", "user_id": "alice", "text": 123})).status == 400
+    # Non-dict body
+    resp = await client.post("/api/channel/messages", data=b"not json")
+    assert resp.status == 400
+    # Missing transcript params
+    assert (await client.get("/api/channel/transcript?bot_id=bot-a")).status == 400
+    assert (await client.get("/api/channel/transcript?user_id=alice")).status == 400
+    assert (await client.get("/api/channel/transcript")).status == 400

@@ -1,3 +1,4 @@
+import asyncio
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
@@ -31,6 +32,17 @@ async def test_admin_state_and_wake(aiohttp_client, agent_configs):
     assert row["connected"] is False and row["buffered"] == 0
     assert state["events"][0]["kind"] == "state"
 
+    # Wake endpoint triggers resume
     assert (await client.post("/api/admin/agents/agent-a/wake")).status == 202
+    await asyncio.sleep(0.05)  # let the wake task run
+    assert ("resume", "agent-a") in driver.calls
+
+    # Log a second event and verify events are newest-first
+    registry.log("agent-a", "test", "second event")
+    state = await (await client.get("/api/admin/state")).json()
+    assert state["events"][0]["kind"] == "test"
+    # Verify there's at least one more event and wake is in the list
+    assert any(e["kind"] == "wake" for e in state["events"])
+
     assert (await client.post("/api/admin/agents/nobody/wake")).status == 404
     assert (await client.get("/admin")).status == 200

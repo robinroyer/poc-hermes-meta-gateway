@@ -14,16 +14,23 @@
 <h2>Événements</h2><div id="events"></div>
 <script>
 const t = (s) => s ? new Date(s * 1000).toLocaleTimeString() : "—";
-async function wake(id) { await fetch(`/api/admin/agents/${id}/wake`, {method: "POST"}); refresh(); }
+const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 async function refresh() {
   const {agents, events} = await (await fetch("/api/admin/state")).json();
-  document.getElementById("agents").innerHTML = agents.map(a => `<tr class="${a.state}">
-    <td>${a.id}</td><td>${a.bot_id}</td><td>${a.owner}</td><td><b>${a.state}</b></td><td>${a.machine}</td>
+  document.getElementById("agents").innerHTML = agents.map(a => `<tr class="${esc(a.state)}">
+    <td>${esc(a.id)}</td><td>${esc(a.bot_id)}</td><td>${esc(a.owner)}</td><td><b>${esc(a.state)}</b></td><td>${esc(a.machine)}</td>
     <td>${a.connected ? "connecté" : "—"}</td><td>${a.buffered}</td>
-    <td>${a.armed.map(j => `${j.job_id} @ ${new Date(j.fire_at).toLocaleTimeString()}`).join("<br>") || "—"}</td>
-    <td>${t(a.last_activity)}</td><td><button onclick="wake('${a.id}')">réveiller</button></td></tr>`).join("");
+    <td>${a.armed.map(j => `${esc(j.job_id)} @ ${new Date(j.fire_at).toLocaleTimeString()}`).join("<br>") || "—"}</td>
+    <td>${t(a.last_activity)}</td><td><button data-id="${esc(a.id)}">réveiller</button></td></tr>`).join("");
+  document.getElementById("agents").addEventListener("click", async (e) => {
+    if (e.target.tagName === "BUTTON") {
+      const id = e.target.getAttribute("data-id");
+      await fetch(`/api/admin/agents/${id}/wake`, {method: "POST"});
+      refresh();
+    }
+  });
   document.getElementById("events").innerHTML = events.map(e =>
-    `<div>${t(e.at)} [${e.agent_id}] ${e.kind} ${e.detail.replace(/</g, "&lt;")}</div>`).join("");
+    `<div>${t(e.at)} [${esc(e.agent_id)}] ${esc(e.kind)} ${esc(e.detail)}</div>`).join("");
 }
 setInterval(refresh, 1000); refresh();
 </script></body></html>

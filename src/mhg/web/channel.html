@@ -15,18 +15,29 @@
 <p id="err"></p>
 <script>
 const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 async function refresh() {
   const q = new URLSearchParams({bot_id: $("bot").value, user_id: $("user").value});
-  const {messages} = await (await fetch(`/api/channel/transcript?${q}`)).json();
-  $("chat").innerHTML = messages.map(m =>
-    `<div class="msg ${m.sender}">${m.sender === "user" ? $("user").value : $("bot").value} : ${m.text.replace(/</g, "&lt;")}</div>`).join("");
+  try {
+    const resp = await fetch(`/api/channel/transcript?${q}`);
+    const data = await resp.json();
+    const {messages} = data;
+    $("chat").innerHTML = messages.map(m =>
+      `<div class="msg ${esc(m.sender)}">${esc(m.sender === "user" ? $("user").value : $("bot").value)} : ${esc(m.text)}</div>`).join("");
+  } catch (e) {
+    $("chat").innerHTML = "<div style='color:red'>Erreur de chargement</div>";
+  }
 }
 $("f").onsubmit = async (e) => {
   e.preventDefault();
   const body = {bot_id: $("bot").value, user_id: $("user").value, text: $("text").value};
-  const resp = await fetch("/api/channel/messages", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
-  const data = await resp.json();
-  $("err").textContent = resp.ok ? `envoyé (agent ${data.agent_state})` : `refusé : ${data.error}`;
+  try {
+    const resp = await fetch("/api/channel/messages", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
+    const data = await resp.json();
+    $("err").textContent = resp.ok ? `envoyé (agent ${esc(data.agent_state)})` : `refusé : ${esc(data.error)}`;
+  } catch (e) {
+    $("err").textContent = "Erreur réseau";
+  }
   $("text").value = "";
   refresh();
 };

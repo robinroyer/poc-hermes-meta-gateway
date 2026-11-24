@@ -48,7 +48,13 @@ def add_admin_routes(
         lifecycle.ensure_awake(agent, "admin")
         return web.json_response({"state": str(agent.state)}, status=202)
 
+    async def admin_page(_: web.Request) -> web.Response:
+        return web.FileResponse(PAGE)
+
+    async def redirect_to_admin(_: web.Request) -> web.Response:
+        raise web.HTTPFound("/admin")
+
     app.router.add_get("/api/admin/state", state)
     app.router.add_post("/api/admin/agents/{agent_id}/wake", wake)
-    app.router.add_get("/admin", lambda _: web.FileResponse(PAGE))
-    app.router.add_get("/", lambda _: web.HTTPFound("/admin"))
+    app.router.add_get("/admin", admin_page)
+    app.router.add_get("/", redirect_to_admin)
