@@ -1,0 +1,113 @@
+"""Wires the meta gateway together and serves it on two listeners (http + https)."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import logging
+from dataclasses import dataclass
+from pathlib import Path
+
+import aiohttp
+from aiohttp import web
+
+from mhg.admin import add_admin_routes
+from mhg.channel import ChannelService
+from mhg.chronos import ChronosNas, HttpPost, JwtSigner
+from mhg.config import NOUS, RELAY, WAKE, Settings, load_settings
+from mhg.lifecycle import Lifecycle
+from mhg.machines.base import MachineDriver
+from mhg.machines.docker import DockerDriver
+from mhg.registry import Registry
+from mhg.relay import RelayHub
+from mhg.tls import ensure_tls, server_ssl_context
+from mhg.transcripts import Transcripts
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class Services:
+    registry: Registry
+    lifecycle: Lifecycle
+    relay: RelayHub
+    chronos: ChronosNas
+    channel: ChannelService
+    transcripts: Transcripts
+    driver: MachineDriver
+
+
+def build_services(settings: Settings, driver: MachineDriver, http_post: HttpPost) -> Services:
+    registry = Registry(settings.agents)
+    lifecycle = Lifecycle(registry, driver)
+    transcripts = Transcripts()
+    relay_secrets = {a.id: settings.secret(a.id, RELAY) for a in settings.agents}
+    relay = RelayHub(registry, lifecycle, transcripts, secret_for=relay_secrets.get)
+    agent_by_token = {settings.secret(a.id, NOUS): a.id for a in settings.agents}
+    chronos = ChronosNas(
+        registry, lifecycle, JwtSigner.load_or_create(settings.state_dir / "jwt.pem"),
+        portal_url=settings.portal_url,
+        agent_for_token=lambda token: registry.find(agent_by_token.get(token, "")),
+        http_post=http_post,
+    )
+    channel = ChannelService(registry, relay, transcripts)
+    return Services(registry, lifecycle, relay, chronos, channel, transcripts, driver)
+
+
+def build_http_app(settings: Settings, services: Services) -> web.Application:
+    app = web.Application()
+    services.relay.add_routes(app)
+    services.chronos.add_routes(app)
+    services.channel.add_routes(app)
+    add_admin_routes(app, services.registry, services.lifecycle, services.relay,
+                     services.driver, services.chronos.armed_for)
+    return app
+
+
+def build_https_app(settings: Settings, services: Services) -> web.Application:
+    app = web.Application()
+    services.lifecycle.add_routes(app, token_for=lambda agent_id: settings.secret(agent_id, WAKE))
+    return app
+
+
+def _json_poster(session: aiohttp.ClientSession) -> HttpPost:
+    async def post(url: str, bearer: str, body: dict) -> int:
+        async with session.post(url, json=body, headers={"Authorization": f"Bearer {bearer}"},
+                                timeout=aiohttp.ClientTimeout(total=15)) as response:
+            return response.status
+
+    return post
+
+
+async def serve(settings: Settings, driver: MachineDriver, host: str = "0.0.0.0") -> None:
+    tls = ensure_tls(settings.state_dir)
+    async with aiohttp.ClientSession() as session:
+        services = build_services(settings, driver, _json_poster(session))
+        await services.lifecycle.sync_from_machines()
+        runners = []
+        for app, port, ssl_context in (
+            (build_http_app(settings, services), settings.http_port, None),
+            (build_https_app(settings, services), settings.https_port, server_ssl_context(tls)),
+        ):
+            runner = web.AppRunner(app)
+            await runner.setup()
+            await web.TCPSite(runner, host, port, ssl_context=ssl_context).start()
+            runners.append(runner)
+        logger.info("meta gateway up: http://localhost:%s/admin", settings.http_port)
+        try:
+            await asyncio.Event().wait()
+        finally:
+            for runner in runners:
+                await runner.cleanup()
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(prog="mhg", description="Meta Hermes Gateway POC")
+    parser.add_argument("--agents", type=Path, default=Path("agents.yaml"))
+    parser.add_argument("--state-dir", type=Path, default=Path(".mhg"))
+    parser.add_argument("--mode", choices=["pause", "stop"], default="pause")
+    parser.add_argument("--host", default="0.0.0.0")
+    args = parser.parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    settings = load_settings(args.agents, args.state_dir)
+    asyncio.run(serve(settings, DockerDriver(mode=args.mode), host=args.host))
