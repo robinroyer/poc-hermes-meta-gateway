@@ -1,4 +1,5 @@
 import asyncio
+import socket
 import ssl
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -7,7 +8,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
-from mhg.app import build_http_app, build_https_app, build_services, main
+from mhg.app import build_http_app, build_https_app, build_services, main, serve
 from mhg.config import API, NOUS, RELAY, WAKE, AgentConfig, Settings
 from mhg.machines.base import MachineStatus
 from mhg.machines.fake import FakeDriver
@@ -118,3 +119,30 @@ async def test_catalogue_survives_a_gateway_restart(aiohttp_client, tmp_path):
     assert [job.job_id for job in second.chronos.all_jobs()] == ["j1"]
     for job in (*first.chronos.all_jobs(), *second.chronos.all_jobs()):
         job.task.cancel()
+
+
+def free_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+async def test_catalogue_is_restored_only_once_the_listeners_are_up(tmp_path, monkeypatch):
+    s = Settings(agents=settings(tmp_path).agents, master_key=b"m" * 32, state_dir=tmp_path,
+                 http_port=free_port(), https_port=free_port())
+    listening_at_restore = {}
+
+    def record_restore(self):
+        for name, port in (("http", s.http_port), ("https", s.https_port)):
+            with socket.socket() as probe:
+                listening_at_restore[name] = probe.connect_ex(("127.0.0.1", port)) == 0
+        listening_at_restore["done"] = True
+
+    monkeypatch.setattr("mhg.app.ChronosNas.restore", record_restore)
+    gateway = asyncio.create_task(serve(s, FakeDriver({})))
+    async with asyncio.timeout(10):
+        while not listening_at_restore:
+            await asyncio.sleep(0.05)
+    gateway.cancel()
+    await asyncio.gather(gateway, return_exceptions=True)
+    assert listening_at_restore == {"http": True, "https": True, "done": True}
