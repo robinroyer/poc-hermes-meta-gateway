@@ -19,9 +19,12 @@ class RecordingPost:
     def __init__(self, statuses):
         self.statuses = list(statuses)
         self.calls = []
+        self.gate: asyncio.Event | None = None
 
     async def __call__(self, url, bearer, body):
         self.calls.append((url, bearer, body))
+        if self.gate:
+            await self.gate.wait()
         status = self.statuses.pop(0)
         if isinstance(status, Exception):
             raise status
@@ -49,6 +52,17 @@ async def env(aiohttp_client, agent_configs, tmp_path):
         for job in nas.armed_for(agent_id):
             if job.task:
                 job.task.cancel()
+
+
+AUTH_A = {"Authorization": "Bearer tok-a"}
+
+
+async def wait_until(condition, attempts=100):
+    for _ in range(attempts):
+        if condition():
+            return
+        await asyncio.sleep(0.02)
+    raise AssertionError("condition not met in time")
 
 
 def provision_body(job_id, fire_at):
@@ -118,3 +132,117 @@ async def test_fire_stops_on_401(env):
     post.statuses = [401]
     await nas.fire(ArmedJob("agent-a", "j9", datetime.now(UTC), "s1", "http://127.0.0.1:18641"))
     assert len(post.calls) == 1 and registry.events[-1].kind == "error"
+
+
+async def test_list_and_fire_body_return_fire_at_verbatim(env):
+    registry, _, nas, post, _, client = env
+    registry.set_state(registry.get("agent-a"), State.RUNNING, "test")
+    soon = (datetime.now(UTC) + timedelta(milliseconds=100)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    body = {**provision_body("j1", datetime.now(UTC)), "fire_at": soon}
+    await client.post("/api/agent-cron/provision", json=body, headers=AUTH_A)
+    listed = await (await client.get("/api/agent-cron/list", headers=AUTH_A)).json()
+    assert listed["armed"][0]["fire_at"] == soon
+    assert isinstance(nas.armed_for("agent-a")[0].fire_at, datetime)
+    await wait_until(lambda: post.calls)
+    assert post.calls[0][2]["fire_at"] == soon
+
+
+async def test_identical_reprovision_is_a_noop_and_never_double_fires(env):
+    registry, _, nas, post, _, client = env
+    registry.set_state(registry.get("agent-a"), State.RUNNING, "test")
+    soon = datetime.now(UTC) + timedelta(milliseconds=150)
+    first = await (await client.post("/api/agent-cron/provision", json=provision_body("j1", soon),
+                                     headers=AUTH_A)).json()
+    task = nas.armed_for("agent-a")[0].task
+    second = await (await client.post("/api/agent-cron/provision", json=provision_body("j1", soon),
+                                      headers=AUTH_A)).json()
+    assert second == first and nas.armed_for("agent-a")[0].task is task
+    await wait_until(lambda: post.calls)
+    await asyncio.sleep(0.1)
+    assert len(post.calls) == 1
+
+
+async def test_reprovision_with_new_fire_at_replaces_the_arm(env):
+    _, _, nas, _, _, client = env
+    first_time = datetime.now(UTC) + timedelta(hours=1)
+    first = await (await client.post("/api/agent-cron/provision", json=provision_body("j1", first_time),
+                                     headers=AUTH_A)).json()
+    second = await (await client.post(
+        "/api/agent-cron/provision", json=provision_body("j1", first_time + timedelta(hours=1)),
+        headers=AUTH_A)).json()
+    assert second["schedule_id"] != first["schedule_id"] and len(nas.armed_for("agent-a")) == 1
+
+
+@pytest.mark.parametrize("path", ["/api/agent-cron/provision", "/api/agent-cron/cancel"])
+async def test_post_endpoints_reject_unknown_bearer(env, path):
+    client = env[-1]
+    resp = await client.post(path, json={"job_id": "j1"}, headers={"Authorization": "Bearer nope"})
+    assert resp.status == 401 and await resp.json() == {"error": "unauthorized"}
+
+
+def valid_body():
+    return provision_body("j1", datetime.now(UTC) + timedelta(hours=1))
+
+
+@pytest.mark.parametrize("mutation", [
+    {"job_id": None}, {"job_id": ""}, {"job_id": 7},
+    {"fire_at": None}, {"fire_at": 1234}, {"fire_at": "tomorrow-ish"},
+    {"agent_callback_url": None}, {"agent_callback_url": ""}, {"agent_callback_url": "ftp://x:1"},
+    {"agent_callback_url": "http://"}, {"agent_callback_url": "127.0.0.1:18641"},
+])
+async def test_provision_rejects_invalid_fields_with_400(env, mutation):
+    nas, client = env[2], env[-1]
+    body = {**valid_body(), **mutation}
+    resp = await client.post("/api/agent-cron/provision", json=body, headers=AUTH_A)
+    assert resp.status == 400 and "error" in await resp.json()
+    assert nas.armed_for("agent-a") == []
+
+
+@pytest.mark.parametrize("path", ["/api/agent-cron/provision", "/api/agent-cron/cancel"])
+@pytest.mark.parametrize("raw", [b"{not json", b"[1, 2]", b'"text"', b""])
+async def test_post_endpoints_reject_non_object_json_with_400(env, path, raw):
+    client = env[-1]
+    resp = await client.post(path, data=raw, headers={**AUTH_A, "Content-Type": "application/json"})
+    assert resp.status == 400 and "error" in await resp.json()
+
+
+@pytest.mark.parametrize("body", [{}, {"job_id": ""}, {"job_id": 3}])
+async def test_cancel_rejects_missing_job_id_with_400(env, body):
+    client = env[-1]
+    resp = await client.post("/api/agent-cron/cancel", json=body, headers=AUTH_A)
+    assert resp.status == 400
+
+
+async def test_unexpected_exception_in_fire_task_is_logged_as_error(env, caplog):
+    registry, _, nas, post, _, client = env
+    registry.set_state(registry.get("agent-a"), State.RUNNING, "test")
+    post.statuses = [ValueError("boom")]
+    soon = datetime.now(UTC) + timedelta(milliseconds=50)
+    await client.post("/api/agent-cron/provision", json=provision_body("j-boom", soon), headers=AUTH_A)
+    await wait_until(lambda: registry.events and registry.events[-1].kind == "error")
+    assert "j-boom" in registry.events[-1].detail and "boom" in registry.events[-1].detail
+    assert "chronos: fire of j-boom" in caplog.text
+    await wait_until(lambda: nas.armed_for("agent-a") == [])
+
+
+async def test_fire_gives_up_after_max_attempts(env):
+    registry, _, nas, post, _, _ = env
+    registry.set_state(registry.get("agent-a"), State.RUNNING, "test")
+    post.statuses = [503, 503, 503]
+    await nas.fire(ArmedJob("agent-a", "j9", datetime.now(UTC), "s1", "http://127.0.0.1:18641"))
+    assert len(post.calls) == 3
+    assert registry.events[-1].kind == "error" and "gave up" in registry.events[-1].detail
+
+
+async def test_cancel_while_firing_is_logged_as_such_and_fire_continues(env):
+    registry, _, _, post, _, client = env
+    registry.set_state(registry.get("agent-a"), State.RUNNING, "test")
+    post.gate = asyncio.Event()
+    soon = datetime.now(UTC) + timedelta(milliseconds=50)
+    await client.post("/api/agent-cron/provision", json=provision_body("j1", soon), headers=AUTH_A)
+    await wait_until(lambda: post.calls)
+    await client.post("/api/agent-cron/cancel", json={"job_id": "j1"}, headers=AUTH_A)
+    cancels = [e for e in registry.events if e.kind == "cron.cancel"]
+    assert len(cancels) == 1 and "already firing" in cancels[0].detail
+    post.gate.set()
+    await wait_until(lambda: registry.events[-1].kind == "cron.fired")

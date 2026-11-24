@@ -7,12 +7,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
+from urllib.parse import urlparse
 
 import aiohttp
 import jwt
@@ -25,6 +27,7 @@ from mhg.lifecycle import Lifecycle
 from mhg.registry import AgentRuntime, Registry, State
 
 HttpPost = Callable[[str, str, dict], Awaitable[int]]
+logger = logging.getLogger(__name__)
 _DONE = {200, 202}
 _FATAL = {400, 401, 403, 404}
 
@@ -66,13 +69,53 @@ class ArmedJob:
     fire_at: datetime
     schedule_id: str
     callback_url: str
+    fire_at_text: str = ""
     firing: bool = False
     task: asyncio.Task | None = field(default=None, repr=False)
+
+    def __post_init__(self) -> None:
+        # Hermes compares fire_at by string equality, so the wire text is kept verbatim.
+        self.fire_at_text = self.fire_at_text or self.fire_at.isoformat()
 
 
 def _parse_fire_at(text: str) -> datetime:
     moment = datetime.fromisoformat(text)
     return moment if moment.tzinfo else moment.replace(tzinfo=UTC)
+
+
+def _bad_request(message: str) -> web.HTTPBadRequest:
+    return web.HTTPBadRequest(text=json.dumps({"error": message}), content_type="application/json")
+
+
+async def _json_object(request: web.Request) -> dict:
+    try:
+        body = await request.json()
+    except ValueError:
+        raise _bad_request("body must be valid JSON") from None
+    if not isinstance(body, dict):
+        raise _bad_request("body must be a JSON object")
+    return body
+
+
+def _required_str(body: dict, key: str) -> str:
+    value = body.get(key)
+    if not isinstance(value, str) or not value:
+        raise _bad_request(f"{key} must be a non-empty string")
+    return value
+
+
+def _parse_provision(body: dict) -> tuple[str, str, datetime, str]:
+    job_id = _required_str(body, "job_id")
+    fire_at_text = _required_str(body, "fire_at")
+    callback_url = _required_str(body, "agent_callback_url")
+    try:
+        fire_at = _parse_fire_at(fire_at_text)
+    except ValueError:
+        raise _bad_request("fire_at must be an ISO-8601 timestamp") from None
+    parsed_url = urlparse(callback_url)
+    if parsed_url.scheme not in {"http", "https"} or not parsed_url.netloc:
+        raise _bad_request("agent_callback_url must be an http(s) URL")
+    return job_id, fire_at_text, fire_at, callback_url
 
 
 class ChronosNas:
@@ -119,10 +162,12 @@ class ChronosNas:
 
     async def _provision(self, request: web.Request) -> web.Response:
         agent = self._caller(request)
-        body = await request.json()
-        job = ArmedJob(agent.id, body["job_id"], _parse_fire_at(body["fire_at"]),
-                       uuid.uuid4().hex, body["agent_callback_url"])
-        self._disarm(agent.id, job.job_id)
+        job_id, fire_at_text, fire_at, callback_url = _parse_provision(await _json_object(request))
+        existing = self._armed.get((agent.id, job_id))
+        if existing and existing.fire_at_text == fire_at_text:
+            return web.json_response({"schedule_id": existing.schedule_id})
+        job = ArmedJob(agent.id, job_id, fire_at, uuid.uuid4().hex, callback_url, fire_at_text)
+        self._disarm(agent.id, job_id)
         self._armed[(agent.id, job.job_id)] = job
         job.task = asyncio.create_task(self._fire_when_due(job))
         self._registry.log(agent.id, "cron.provision", f"{job.job_id} @ {job.fire_at.isoformat()}")
@@ -130,25 +175,27 @@ class ChronosNas:
 
     async def _cancel(self, request: web.Request) -> web.Response:
         agent = self._caller(request)
-        job_id = (await request.json())["job_id"]
-        if self._disarm(agent.id, job_id):
-            self._registry.log(agent.id, "cron.cancel", job_id)
+        job_id = _required_str(await _json_object(request), "job_id")
+        job = self._disarm(agent.id, job_id)
+        if job:
+            note = " (already firing, fire continues)" if job.firing else ""
+            self._registry.log(agent.id, "cron.cancel", job_id + note)
         return web.json_response({"ok": True})
 
     async def _list(self, request: web.Request) -> web.Response:
         agent = self._caller(request)
-        armed = [{"job_id": j.job_id, "fire_at": j.fire_at.isoformat(), "schedule_id": j.schedule_id}
+        armed = [{"job_id": j.job_id, "fire_at": j.fire_at_text, "schedule_id": j.schedule_id}
                  for j in self.armed_for(agent.id)]
         return web.json_response({"armed": armed})
 
     async def _jwks(self, _: web.Request) -> web.Response:
         return web.json_response(self._signer.jwks())
 
-    def _disarm(self, agent_id: str, job_id: str) -> bool:
+    def _disarm(self, agent_id: str, job_id: str) -> ArmedJob | None:
         job = self._armed.pop((agent_id, job_id), None)
         if job and job.task and not job.firing:
             job.task.cancel()
-        return job is not None
+        return job
 
     async def _fire_when_due(self, job: ArmedJob) -> None:
         delay = (job.fire_at - datetime.now(UTC)).total_seconds()
@@ -157,6 +204,9 @@ class ChronosNas:
         job.firing = True
         try:
             await self.fire(job)
+        except Exception as exc:
+            logger.exception("chronos: fire of %s for %s failed", job.job_id, job.agent_id)
+            self._registry.log(job.agent_id, "error", f"cron {job.job_id}: fire failed: {exc!r}")
         finally:
             key = (job.agent_id, job.job_id)
             if self._armed.get(key) is job:
@@ -172,7 +222,7 @@ class ChronosNas:
 
     async def _post_fire(self, agent: AgentRuntime, job: ArmedJob) -> None:
         url = job.callback_url.rstrip("/") + "/api/cron/fire"
-        body = {"job_id": job.job_id, "fire_at": job.fire_at.isoformat()}
+        body = {"job_id": job.job_id, "fire_at": job.fire_at_text}
         for attempt in range(1, self._max_attempts + 1):
             token = self._signer.mint(issuer=self._portal_url, audience=f"agent:{agent.id}")
             try:
