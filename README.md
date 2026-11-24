@@ -19,6 +19,9 @@ Against three real Hermes containers (`agent-a`/alice, `agent-b`/bob, `agent-c`/
 4. **Cron.** Hermes registers its cron jobs with the gateway through the Chronos contract.
    At fire time the gateway wakes the owning agent only, fires the job, and the result lands
    in the owner's chat.
+5. **Cron management.** A bot's owner lists, adds and deletes the agent's crons from the
+   channel. Listing never wakes the agent; adding and deleting go through Hermes' own jobs
+   API. The admin shows every agent's crons.
 
 ## Architecture
 
@@ -31,7 +34,10 @@ Against three real Hermes containers (`agent-a`/alice, `agent-b`/bob, `agent-c`/
    │            outbound results, going_idle/ack, per-agent buffer, │
    │            ack-gated drain on reconnect                        │
    │ chronos    fake NAS: provision/cancel/list, one timer per job, │
-   │            RS256 JWT + JWKS, POST fire with retry              │
+   │            RS256 JWT + JWKS, POST fire with retry, catalogue   │
+   │            persisted in .mhg/chronos.json                      │
+   │ crons      owner-only list/add/delete for the channel, through │
+   │            Hermes' jobs API (/api/jobs)                        │
    │ lifecycle  per-agent state machine, https /sleep and /wake     │
    │ machines   MachineDriver ← DockerDriver (pause|stop mode)      │
    └───────────────┬────────────────────────────────────────────────┘
@@ -84,7 +90,67 @@ uv run python scripts/fleet.py up             # terminal 2: fake LLM + 3 Hermes 
   At each fire, carol receives `Cronjob Response: bonjour-carol ... [agent-c] reçu : Dis
   bonjour à carol` in her chat with `bot-c`, even if agent-c was asleep.
 - Tear down: `uv run python scripts/fleet.py down` (removes the `mhg-*` containers and the
-  agents' homes), then stop the gateway.
+  agents' homes), then stop the gateway. Delete `.mhg/chronos.json` too before starting a
+  fresh fleet: it lists the jobs of the homes that were just removed, and the gateway would
+  re-arm and fire them.
+
+## Cron management
+
+Hermes owns its jobs (its home, `hermes cron` CLI, `/api/jobs` API). The gateway keeps a
+catalogue of the jobs Hermes provisioned through Chronos and adds their metadata to it.
+
+- **Catalogue.** Each provisioned job (`job_id`, next `fire_at`, callback) is persisted in
+  `.mhg/chronos.json` with its metadata (`name`, `schedule`, `prompt`, `deliver`) and the
+  result of its last fire (`last_fire_at`, `last_status`: `accepted 202`, `refused <code>`,
+  `gave up` or `failed`). It is rewritten on every change. At startup the gateway re-arms
+  it, and a fire that is already past due runs immediately.
+- **Metadata enrichment.** Chronos provisions carry no name or prompt. When a job is
+  provisioned without known metadata (for example one created with `hermes cron create`), the
+  gateway reads it once from the agent's `GET /api/jobs/{id}`; the agent is awake at that
+  moment since it is the one provisioning. The metadata is kept when Hermes provisions the
+  next occurrence after a fire. A Hermes `cancel` or a delete drops the job and its metadata.
+- **Channel endpoints.** All three are owner-only: an unknown bot gives 404, a non-owner
+  gives 403 plus a `channel.rejected` event, and nothing is woken.
+  - `GET /api/channel/crons?bot_id=&user_id=` → `{"crons": [{job_id, name, schedule, prompt,
+    deliver, fire_at, last_fire_at, last_status}]}`. It is served from the catalogue and
+    **never wakes the agent**. Metadata fields are `null` while unknown.
+  - `POST /api/channel/crons` with JSON `{bot_id, user_id, name, schedule, prompt}` wakes the
+    agent, waits for it to run, then creates the job through Hermes' `POST /api/jobs` with
+    `deliver: telegram:<user_id>`. Answers 201 `{"cron": ...}`. Hermes refusing the job (bad
+    schedule, ...) gives 400 with Hermes' message, Hermes failing gives 502, and an agent
+    that does not wake in time gives 504.
+  - `DELETE /api/channel/crons/{job_id}?bot_id=&user_id=` (`Content-Type: application/json`,
+    no body) only accepts a job of that agent's catalogue (404 otherwise). It wakes the
+    agent, deletes the job in Hermes and forgets it. Answers 200 `{"deleted": job_id}`.
+- **Channel UI.** The "Crons de l'agent" table under the chat lists the selected bot's crons
+  (polled every 3 s, without waking). The owner can delete a job there or add one (name,
+  planning such as `every 3m`, prompt). The page shows "réveil de l'agent…" while the agent
+  is being woken.
+- **Admin.** `GET /api/admin/state` has a top-level `crons` list: every agent's jobs, with
+  `agent_id`, `owner` and `bot_id`. `/admin` shows it as one global table.
+
+### Events
+
+`/admin` shows the latest 100 events and filters them by category.
+
+| kind | meaning |
+|---|---|
+| `channel.message` | a user message to a bot, delivered `live` or `buffered` for a sleeping agent |
+| `channel.rejected` | a non-owner was refused (`message`, `cron.list`, `cron.add` or `cron.delete`) |
+| `channel.reply` | an agent message sent to a user (replies and cron outputs) |
+| `channel.cron.add` / `channel.cron.delete` | the owner added or deleted a cron from the channel |
+| `idle.going_idle` | Hermes announced it is idle on the relay and the gateway acked it |
+| `idle.sleep` | Hermes' `POST /sleep`: `accepted (machine suspended)` or `refused (<reason>)` |
+| `idle.wake_url` | Hermes called its wake URL |
+| `relay.connected` / `relay.closed` | relay handshake done / relay socket closed |
+| `relay.drained` | Hermes acked a buffered inbound message after reconnecting |
+| `cron.provision` / `cron.cancel` | Hermes armed (or re-armed) / cancelled a job through Chronos |
+| `cron.fire` / `cron.fired` / `cron.retry` | a job is due / its fire was accepted / a fire attempt is retried |
+| `cron.meta` / `cron.forget` / `cron.restore` | metadata fetched from Hermes / job forgotten after a delete / job re-armed at startup |
+| `state` | lifecycle transition, with its reason |
+| `wake` | the gateway is waking an agent; the detail is the cause (`cron <job_id>`, `cron add`, ...) |
+| `interrupt` | Hermes sent a relay `interrupt` frame for a session (logged only) |
+| `error` | something failed (wake, fire, Hermes jobs API, metadata fetch) |
 
 ### `--mode stop`
 
@@ -98,35 +164,45 @@ not subject to the re-dial hold described in the wiring notes.
 ```sh
 uv run pytest                  # unit suite: no Docker, fake driver and scripted fake Hermes
 uv run pytest -m docker        # Docker driver test: needs a local Docker daemon
-uv run pytest -m e2e -s -v     # end-to-end against the 3 real containers (~6 min)
+uv run pytest -m e2e -s -v     # end-to-end against the 3 real containers (~12 min)
 ```
 
 The e2e suite starts the gateway (`python -m mhg.app`, log in `.mhg/e2e-gateway.log`) and
 the fleet itself, so stop any running gateway and fleet first. It always runs
-`fleet.py down` and stops the gateway at the end. Scenarios, in order:
+`fleet.py down` and stops the gateway at the end, and deletes `.mhg/chronos.json` before
+and after the run. Scenarios, in order:
 
 1. all three agents connect;
-2. all three go idle and are suspended on their own (containers paused);
-3. bob writing to bot-a is refused, and agent-a stays asleep;
+2. all three go idle and are suspended on their own (containers paused), with
+   `idle.going_idle` and an accepted `idle.sleep` each;
+3. bob writing to bot-a is refused (`channel.rejected`), and agent-a stays asleep;
 4. alice writing to bot-a wakes agent-a only; the reply `[agent-a] reçu : bonjour` arrives
    exactly once, and the wake latency is printed;
 5. a cron on agent-c fires while agent-c is asleep: only agent-c is woken, and carol
-   receives the job output exactly once.
+   receives the job output exactly once;
+6. cron management from the channel on bot-c: carol deletes test 5's job (created with the
+   CLI, named through metadata enrichment). bob's list and add are refused while agent-c
+   sleeps, and nothing wakes. carol adds a job (`every 3m`): 201, visible with its metadata
+   in her list and in the admin `crons`. Her list does not wake the sleeping agent-c. At
+   fire time only agent-c wakes, the output arrives once, and the next occurrence keeps the
+   metadata with `last_status` accepted. carol deletes it: gone from both lists, and no fire
+   until 30 s past its next fire time. agent-a and agent-b are never woken.
 
 ## POC limits
 
-- **In-memory state.** Buffers, transcripts, armed crons and events are lost when the
-  gateway restarts: restart the fleet along with it.
+- **In-memory state.** Buffers, transcripts and events are lost when the gateway restarts:
+  restart the fleet along with it. Only the cron catalogue (`.mhg/chronos.json`) survives.
 - **No real platforms.** The stub channel pretends to be Telegram on the relay.
 - **The stub user identity is asserted by the UI.** Whoever calls the channel API chooses
   `user_id`; the owner check only proves routing, not authentication.
 - **Trusted machine only.** The channel, admin and transcript APIs are unauthenticated and
   trust any local caller. The gateway binds `127.0.0.1` by default, but the Hermes containers
   share the host loopback (host networking), so an agent with tool access could call these
-  APIs itself: read another user's transcript, or post as another user. Cross-site POSTs from
-  a browser are mitigated (the JSON POST endpoints of the UI/API require
-  `Content-Type: application/json`, which a cross-site page cannot send without a CORS
-  preflight), but nothing protects against a local process. Run it only on a trusted machine.
+  APIs itself: read another user's transcript, post as another user or manage their crons.
+  Cross-site requests from a browser are mitigated (the POST and DELETE endpoints of the
+  UI/API require `Content-Type: application/json`, which a cross-site page cannot send
+  without a CORS preflight), but nothing protects against a local process. Run it only on a
+  trusted machine.
 - **Hermes runs on the host network** (see below), so agents share the host's network
   namespace and need unique fixed ports.
 - **Wake shortly after a pause is slow.** An agent woken less than about 60 s after it was
@@ -208,6 +284,13 @@ from the original plan, or a fact the plan could not know.
   `fire_at`).
 - `auth.json` with only `providers.nous.access_token` is enough for `is_available()`.
   Keep `nous.keepalive_interval_seconds: 0`.
+- Jobs API (used by the channel's cron management): `POST /api/jobs`, `GET` and `DELETE
+  /api/jobs/{id}` on the agent's API server, with `Authorization: Bearer <API_SERVER_KEY>`.
+  Create and get answer `{"job": {id, name, prompt, deliver, schedule, schedule_display,
+  ...}}`; `schedule` is a parsed object, so the gateway shows `schedule_display`. Job ids are
+  12 hex characters. Errors are `{"error": "<text>"}`, except a bad key (401), which gives
+  `{"error": {"message": ...}}`. A job created through the API is provisioned to Chronos
+  right away, the same as with the CLI.
 
 ### Noise you can ignore
 - `⚠ install out of sync (pnpm: not installed or outdated)` on every `hermes` invocation.
