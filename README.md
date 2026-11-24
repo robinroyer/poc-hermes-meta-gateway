@@ -1,5 +1,131 @@
 # Meta Hermes Gateway (POC)
 
+One Python process placed in front of several **real Hermes agents**
+(`nousresearch/hermes-agent:v0.23.4`) that owns their whole lifecycle: it fronts their
+messaging channel, wakes the right agent (and only that one) when a message or a cron fire
+is due, and suspends an agent when Hermes itself declares it is idle.
+
+## What it proves
+
+Against three real Hermes containers (`agent-a`/alice, `agent-b`/bob, `agent-c`/carol):
+
+1. **Channels.** A stub channel (one bot per agent) routes each message to its agent and
+   refuses anyone but the bot's owner. A refused message wakes nothing.
+2. **Wake on message.** A message to a sleeping agent is buffered, the agent's container is
+   resumed, and the message is delivered exactly once after the relay reconnects.
+3. **Going idle.** Hermes' scale-to-zero watcher drains through the relay `going_idle`
+   handshake and asks the gateway to suspend it (`POST /sleep`). The gateway pauses the
+   container.
+4. **Cron.** Hermes registers its cron jobs with the gateway through the Chronos contract.
+   At fire time the gateway wakes the owning agent only, fires the job, and the result lands
+   in the owner's chat.
+
+## Architecture
+
+```
+ browser ── /channel ─┐        ┌─ /admin
+                      ▼        ▼
+   ┌──────────────── meta gateway (host) ───────────────────────────┐
+   │ channel    bot→agent routing, owner check, chat transcripts    │
+   │ relay      WS /relay connector: hello→descriptor, inbound,     │
+   │            outbound results, going_idle/ack, per-agent buffer, │
+   │            ack-gated drain on reconnect                        │
+   │ chronos    fake NAS: provision/cancel/list, one timer per job, │
+   │            RS256 JWT + JWKS, POST fire with retry              │
+   │ lifecycle  per-agent state machine, https /sleep and /wake     │
+   │ machines   MachineDriver ← DockerDriver (pause|stop mode)      │
+   └───────────────┬────────────────────────────────────────────────┘
+        host network (containers reach the gateway via host.docker.internal → 127.0.0.1)
+   ┌──────────┬──────────┬──────────┬──────────┐
+ hermes-a   hermes-b   hermes-c   fake-llm
+ owner alice owner bob owner carol (OpenAI-compatible SSE, deterministic)
+```
+
+Listeners (ports from the `gateway:` section of `agents.yaml`):
+- `http://0.0.0.0:18080`: UI pages (`/channel`, `/admin`), JSON API, relay WebSocket
+  `/relay`, Chronos NAS `/api/agent-cron/*`, JWKS.
+- `https://0.0.0.0:18443`: `/sleep/{agent}` and `/wake/{agent}` only (Hermes requires an
+  https sleep URL). The certificate is signed by a local CA generated under `.mhg/` on first
+  run and mounted into each container as its CA bundle.
+
+The fake LLM replies `[<agent-id>] reçu : <user text>`, so every reply says which agent
+produced it.
+
+## Prerequisites
+
+- Docker (the daemon must be reachable by your user).
+- [uv](https://docs.astral.sh/uv/) and Python 3.12+.
+- The Hermes image: `docker pull nousresearch/hermes-agent:v0.23.4`.
+  The fake LLM image (`mhg-fake-llm`) is built by `scripts/fleet.py up`.
+- Free ports: 18080, 18443 (gateway), 18000 (fake LLM), 18641-18643 (Hermes API servers).
+
+## Run
+
+Start the gateway **before** the fleet: Hermes backs off for minutes between relay retries
+if the gateway is not there.
+
+```sh
+uv sync
+uv run mhg                                    # terminal 1: the meta gateway
+uv run python scripts/fleet.py up             # terminal 2: fake LLM + 3 Hermes containers
+```
+
+- Open `http://localhost:18080/channel` to chat as alice, bob or carol with any bot (the UI
+  shows refusals inline), and `http://localhost:18080/admin` to watch states, buffers, armed
+  crons and events.
+- With the default `--idle-minutes 0.5`, an idle agent is suspended about a minute after its
+  last activity.
+- Create a demo cron on one agent (wakes it, then runs `hermes cron create` inside it):
+  ```sh
+  uv run python scripts/cron_demo.py agent-c            # default --schedule "every 3m"
+  ```
+  At each fire, carol receives `Cronjob Response: bonjour-carol ... [agent-c] reçu : Dis
+  bonjour à carol` in her chat with `bot-c`, even if agent-c was asleep.
+- Tear down: `uv run python scripts/fleet.py down` (removes the `mhg-*` containers and the
+  agents' homes), then stop the gateway.
+
+### `--mode stop`
+
+`uv run mhg --mode stop` suspends agents with `docker stop` instead of `docker pause`, and
+wakes them with `docker start`. Hermes then reboots on every wake (about 10 s; its home and
+cron jobs survive on the bind mount) instead of resuming in well under a second, but it is
+not subject to the re-dial hold described in the wiring notes.
+
+## Tests
+
+```sh
+uv run pytest                  # unit suite: no Docker, fake driver and scripted fake Hermes
+uv run pytest -m e2e -s -v     # end-to-end against the 3 real containers (~6 min)
+```
+
+The e2e suite starts the gateway (`python -m mhg.app`, log in `.mhg/e2e-gateway.log`) and
+the fleet itself, so stop any running gateway and fleet first. It always runs
+`fleet.py down` and stops the gateway at the end. Scenarios, in order:
+
+1. all three agents connect;
+2. all three go idle and are suspended on their own (containers paused);
+3. bob writing to bot-a is refused, and agent-a stays asleep;
+4. alice writing to bot-a wakes agent-a only; the reply `[agent-a] reçu : bonjour` arrives
+   exactly once, and the wake latency is printed;
+5. a cron on agent-c fires while agent-c is asleep: only agent-c is woken, and carol
+   receives the job output exactly once.
+
+## POC limits
+
+- **In-memory state.** Buffers, transcripts, armed crons and events are lost when the
+  gateway restarts: restart the fleet along with it.
+- **No real platforms.** The stub channel pretends to be Telegram on the relay.
+- **The stub user identity is asserted by the UI.** Whoever calls the channel API chooses
+  `user_id`; the owner check only proves routing, not authentication.
+- **Trusted machine only.** The gateway binds `0.0.0.0` and its admin and channel APIs are
+  unauthenticated (anyone who can reach port 18080 can read transcripts, send messages as any
+  user and wake agents). Run it only on a trusted machine or pass `--host 127.0.0.1`.
+- **Hermes runs on the host network** (see below), so agents share the host's network
+  namespace and need unique fixed ports.
+- **Wake shortly after a pause is slow.** An agent woken less than about 60 s after it was
+  paused waits for the rest of Hermes' re-dial hold (see below). `--mode stop` avoids it.
+- The wake token appears in the gateway's access log (sleep URL query string).
+
 ## Hermes wiring notes
 
 Verified against `nousresearch/hermes-agent:v0.23.4` (its `gateway/` and `plugins/` match
