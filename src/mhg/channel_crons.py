@@ -22,6 +22,8 @@ from mhg.registry import AgentRuntime, Registry, State
 
 JOB_ID = re.compile(r"[a-f0-9]{12}")
 T = TypeVar("T")
+# Hermes refusing our API key is the gateway's misconfiguration, not the user's mistake.
+HERMES_AUTH_REFUSALS = {401, 403}
 
 
 class ChannelCrons:
@@ -99,7 +101,7 @@ class ChannelCrons:
             return await call()
         except HermesJobsError as exc:
             self._registry.log(agent.id, "error", f"{reason}: Hermes answered {exc.status}: {exc}")
-            rejected = 400 <= exc.status < 500
+            rejected = 400 <= exc.status < 500 and exc.status not in HERMES_AUTH_REFUSALS
             raise json_error(web.HTTPBadRequest if rejected else web.HTTPBadGateway, str(exc)) from exc
         except (aiohttp.ClientError, TimeoutError) as exc:
             self._registry.log(agent.id, "error", f"{reason}: Hermes unreachable: {exc!r}")

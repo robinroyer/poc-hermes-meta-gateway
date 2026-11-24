@@ -131,6 +131,7 @@ async def test_list_by_a_non_owner_is_refused_and_logged_without_waking(env):
     registry, driver, _, _, client = env
     response = await client.get(list_url(user="bob"))
     assert response.status == 403
+    assert (await response.json())["error"] == "bob n'est pas autorisé à gérer les crons de bot-a"
     assert events(registry, "channel.rejected") == ["bob is not the owner of bot-a (cron.list)"]
     assert driver.calls == []
 
@@ -197,9 +198,10 @@ async def test_add_without_json_content_type_is_refused(env):
     assert driver.calls == [] and jobs.created == []
 
 
-async def test_add_relays_a_hermes_rejection_as_400(env):
+@pytest.mark.parametrize("status", [400, 404, 409, 422])
+async def test_add_relays_a_hermes_rejection_as_400(env, status):
     registry, _, _, jobs, client = env
-    jobs.create_error = HermesJobsError(400, "Invalid schedule 'soon'")
+    jobs.create_error = HermesJobsError(status, "Invalid schedule 'soon'")
     response = await client.post("/api/channel/crons", json=CREATE)
     assert response.status == 400
     assert (await response.json())["error"] == "Invalid schedule 'soon'"
@@ -207,9 +209,10 @@ async def test_add_relays_a_hermes_rejection_as_400(env):
     assert "Invalid schedule" in events(registry, "error")[0]
 
 
-@pytest.mark.parametrize("error", [HermesJobsError(500, "boom"), aiohttp.ClientConnectionError(),
+@pytest.mark.parametrize("error", [HermesJobsError(500, "boom"), HermesJobsError(401, "bad key"),
+                                   HermesJobsError(403, "forbidden"), aiohttp.ClientConnectionError(),
                                    TimeoutError()])
-async def test_add_maps_hermes_failures_to_502(env, error):
+async def test_add_maps_hermes_failures_and_auth_refusals_to_502(env, error):
     registry, _, _, jobs, client = env
     jobs.create_error = error
     assert (await client.post("/api/channel/crons", json=CREATE)).status == 502
