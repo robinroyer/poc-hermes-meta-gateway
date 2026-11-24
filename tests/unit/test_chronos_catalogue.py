@@ -296,3 +296,34 @@ async def test_restore_without_a_file_is_a_noop(harness):
     nas = harness.new_nas(store_path=harness.store_path)
     nas.restore()
     assert nas.all_jobs() == []
+
+
+async def test_cancelled_fire_keeps_the_job_in_the_catalogue_for_the_next_restore(harness):
+    harness.registry.set_state(harness.registry.get("agent-a"), State.RUNNING, "test")
+    harness.post.gate = asyncio.Event()  # the fire waits for the agent's answer
+    nas = harness.new_nas(store_path=harness.store_path)
+    client = await harness.client_for(nas)
+    await provision(client, "j1", datetime.now(UTC) + timedelta(milliseconds=30))
+    await wait_until(lambda: harness.post.calls)
+    job = nas.armed_for("agent-a")[0]
+    job.task.cancel()  # what asyncio.run does to every task on Ctrl-C
+    await asyncio.gather(job.task, return_exceptions=True)
+    assert [j.job_id for j in nas.armed_for("agent-a")] == ["j1"]
+    assert [row["job_id"] for row in json.loads(harness.store_path.read_text())] == ["j1"]
+
+
+async def test_catalogue_file_is_private_to_the_owner(harness):
+    nas = harness.new_nas(store_path=harness.store_path)
+    client = await harness.client_for(nas)
+    await provision(client, "j1", datetime.now(UTC) + HOUR)
+    assert harness.store_path.stat().st_mode & 0o777 == 0o600
+
+
+async def test_restore_leaves_a_job_that_is_already_armed_alone(harness):
+    nas = harness.new_nas(store_path=harness.store_path)
+    client = await harness.client_for(nas)
+    await provision(client, "j1", datetime.now(UTC) + HOUR)
+    armed = nas.armed_for("agent-a")[0]
+    nas.restore()
+    assert nas.armed_for("agent-a") == [armed] and not armed.task.cancelled()
+    assert "cron.restore" not in [e.kind for e in harness.registry.events]

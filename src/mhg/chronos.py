@@ -221,6 +221,8 @@ class ChronosNas:
                 logger.warning("chronos: skipping persisted job %s of unknown agent %s",
                                row["job_id"], row["agent_id"])
                 continue
+            if (row["agent_id"], row["job_id"]) in self._armed:
+                continue
             job = _job_from_row(row)
             self._arm(job)
             self._registry.log(job.agent_id, "cron.restore", f"{job.job_id} @ {job.fire_at_text}")
@@ -298,6 +300,7 @@ class ChronosNas:
         rows = [_job_to_row(job) for job in self.all_jobs()]
         scratch = self._store_path.with_suffix(".tmp")
         scratch.write_text(json.dumps(rows, indent=2))
+        scratch.chmod(0o600)
         os.replace(scratch, self._store_path)
 
     def _start_enrichment(self, job: ArmedJob) -> None:
@@ -341,12 +344,15 @@ class ChronosNas:
             logger.exception("chronos: fire of %s for %s failed", job.job_id, job.agent_id)
             self._registry.log(job.agent_id, "error", f"cron {job.job_id}: fire failed: {exc!r}")
             self._record_fire(job, "failed")
-        finally:
-            key = (job.agent_id, job.job_id)
-            if self._armed.get(key) is job:
-                del self._armed[key]
-                self._memos[key] = _Memo(job.meta, job.last_fire_at, job.last_status)
-                self._persist()
+        self._retire(job)
+
+    def _retire(self, job: ArmedJob) -> None:
+        """Hermes re-arms after a completed fire; a cancelled fire never gets here, so restore() redoes it."""
+        key = (job.agent_id, job.job_id)
+        if self._armed.get(key) is job:
+            del self._armed[key]
+            self._memos[key] = _Memo(job.meta, job.last_fire_at, job.last_status)
+            self._persist()
 
     async def fire(self, job: ArmedJob) -> None:
         agent = self._registry.get(job.agent_id)
