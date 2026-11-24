@@ -1,4 +1,5 @@
 import asyncio
+import json
 
 import pytest
 from aiohttp import web
@@ -6,7 +7,7 @@ from aiohttp import web
 from mhg.lifecycle import Lifecycle
 from mhg.machines.base import MachineStatus
 from mhg.machines.fake import FakeDriver
-from mhg.registry import Registry, State
+from mhg.registry import BufferedEvent, Registry, State
 from mhg.relay import RelayHub
 from mhg.transcripts import Transcripts
 from tests.unit.fake_hermes import FakeHermes
@@ -18,6 +19,12 @@ def event(text: str) -> dict:
     return {"text": text, "message_type": "text",
             "source": {"platform": "telegram", "chat_id": "alice", "chat_type": "dm",
                        "user_id": "alice", "user_name": "alice"}}
+
+
+async def wait_until(condition, timeout: float = 2.0) -> None:
+    async with asyncio.timeout(timeout):
+        while not condition():
+            await asyncio.sleep(0.01)
 
 
 @pytest.fixture
@@ -105,7 +112,9 @@ async def test_going_idle_flips_to_buffered(env):
     assert (await hermes.recv())["type"] == "going_idle_ack"
     assert agent.state == State.DRAINING
     await hermes.ws.close()
+    await wait_until(lambda: not hub.is_connected("agent-a"))
     await hub.deliver(agent, event("late"))
+    await asyncio.sleep(0)
     assert len(agent.buffer) == 1 and agent.wake_requested
     assert agent.state == State.DRAINING  # stays draining after the dormant close
     assert driver.calls == []  # not asleep yet: no machine action
@@ -124,3 +133,78 @@ async def test_unexpected_close_while_running_goes_starting(env):
 async def test_relay_policy_is_accepted(env):
     *_, client = env
     assert (await client.post("/relay/policy", json={"platform": "telegram"})).status == 200
+
+
+async def test_live_send_failure_buffers_the_event(env, monkeypatch):
+    registry, _, hub, _, client = env
+    hermes = FakeHermes(client, "agent-a", "sa", "bot-a")
+    await hermes.connect()
+    await hermes.handshake()
+    agent = registry.get("agent-a")
+
+    async def broken_send(*_args, **_kwargs):
+        raise ConnectionResetError("half-closed")
+
+    monkeypatch.setattr(hub._sessions["agent-a"].ws, "send_str", broken_send)
+    await hub.deliver(agent, event("fragile"))
+    assert [b.event["text"] for b in agent.buffer] == ["fragile"]
+
+
+@pytest.mark.parametrize("junk", ["[]", "1", '"text"', "null", "{not json"])
+async def test_junk_frames_do_not_kill_the_session(env, junk):
+    *_, client = env
+    hermes = FakeHermes(client, "agent-a", "sa", "bot-a")
+    await hermes.connect()
+    await hermes.handshake()
+    await hermes.ws.send_str(junk + "\n")
+    await hermes.send({"type": "outbound", "requestId": "r2", "action": "not-a-dict"})
+    result = await hermes.recv()
+    assert result["requestId"] == "r2" and result["result"]["success"] is True
+
+
+async def test_sink_failure_answers_with_an_unsuccessful_result(aiohttp_client, agent_configs):
+    class BrokenSink:
+        def handle_outbound(self, agent, action):
+            raise ValueError("boom")
+
+    registry = Registry(agent_configs)
+    lifecycle = Lifecycle(registry, FakeDriver({}), wake_timeout_s=5)
+    hub = RelayHub(registry, lifecycle, BrokenSink(), secret_for=SECRETS.get)
+    app = web.Application()
+    hub.add_routes(app)
+    hermes = FakeHermes(await aiohttp_client(app), "agent-a", "sa", "bot-a")
+    await hermes.connect()
+    await hermes.handshake()
+    await hermes.send({"type": "outbound", "requestId": "r3", "action": {"op": "send"}})
+    result = await hermes.recv()
+    assert result["result"] == {"success": False, "error": "boom"}
+    await hermes.send({"type": "outbound", "requestId": "r4", "action": {"op": "send"}})
+    assert (await hermes.recv())["requestId"] == "r4"  # session survived
+
+
+async def test_ack_is_ignored_when_the_head_changed_since_it_was_sent(env):
+    registry, _, hub, _, client = env
+    agent = registry.get("agent-a")
+    await hub.deliver(agent, event("one"))
+    hermes = FakeHermes(client, "agent-a", "sa", "bot-a")
+    await hermes.connect()
+    await hermes.handshake()
+    first = await hermes.recv()
+    agent.buffer[0] = BufferedEvent("replacement", event("other"))
+    await hub._on_inbound_ack(hub._sessions["agent-a"], {"bufferId": first["bufferId"]})
+    assert [b.buffer_id for b in agent.buffer] == ["replacement"]
+
+
+async def test_frames_from_a_replaced_session_are_ignored(env):
+    _, _, hub, transcripts, client = env
+    old = FakeHermes(client, "agent-a", "sa", "bot-a")
+    await old.connect()
+    await old.handshake()
+    stale_session = hub._sessions["agent-a"]
+    new = FakeHermes(client, "agent-a", "sa", "bot-a")
+    await new.connect()
+    await new.handshake()
+    stale_frame = {"type": "outbound", "requestId": "stale",
+                   "action": {"op": "send", "chat_id": "alice", "content": "stale"}}
+    await hub._on_text(stale_session, json.dumps(stale_frame) + "\n")
+    assert transcripts.get("bot-a", "alice") == []

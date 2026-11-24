@@ -84,12 +84,20 @@ class RelayHub:
     async def deliver(self, agent: AgentRuntime, event: dict) -> None:
         self._registry.touch(agent)
         session = self._sessions.get(agent.id)
-        if session and session.live:
-            await _send(session.ws, {"type": "inbound", "event": event})
+        if session and session.live and await self._try_send_live(session, event):
             return
         agent.buffer.append(BufferedEvent(uuid.uuid4().hex, event))
         self._registry.log(agent.id, "buffered", f"{len(agent.buffer)} pending")
         self._lifecycle.ensure_awake(agent, "message")
+
+    async def _try_send_live(self, session: _Session, event: dict) -> bool:
+        try:
+            await _send(session.ws, {"type": "inbound", "event": event})
+        except (ConnectionError, RuntimeError) as exc:
+            session.live = False
+            self._registry.log(session.agent.id, "error", f"live send failed: {exc}")
+            return False
+        return True
 
     async def _accept_policy(self, request: web.Request) -> web.Response:
         return web.json_response({"ok": True})
@@ -141,6 +149,11 @@ class RelayHub:
             except json.JSONDecodeError:
                 logger.warning("relay: malformed frame from %s", session.agent.id)
                 continue
+            if not isinstance(frame, dict):
+                logger.warning("relay: non-object frame from %s", session.agent.id)
+                continue
+            if self._sessions.get(session.agent.id) is not session:
+                return
             handler = self._handlers.get(frame.get("type"))
             if handler:
                 await handler(session, frame)
@@ -166,15 +179,24 @@ class RelayHub:
         await _send(session.ws, {"type": "inbound", "event": head.event, "bufferId": head.buffer_id})
 
     async def _on_inbound_ack(self, session: _Session, frame: dict) -> None:
-        if session.in_flight is None or frame.get("bufferId") != session.in_flight:
+        buffer_id = frame.get("bufferId")
+        agent = session.agent
+        if session.in_flight is None or buffer_id != session.in_flight:
             return
-        session.agent.buffer.pop(0)
-        self._registry.log(session.agent.id, "drained", frame["bufferId"][:8])
+        if not agent.buffer or agent.buffer[0].buffer_id != buffer_id:
+            return
+        agent.buffer.pop(0)
+        self._registry.log(agent.id, "drained", buffer_id[:8])
         await self._drain_next(session)
 
     async def _on_outbound(self, session: _Session, frame: dict) -> None:
         self._registry.touch(session.agent)
-        result = self._sink.handle_outbound(session.agent, frame.get("action") or {})
+        action = frame.get("action")
+        try:
+            result = self._sink.handle_outbound(session.agent, action if isinstance(action, dict) else {})
+        except Exception as exc:  # a faulty sink must not kill the relay session
+            logger.exception("relay: outbound sink failed for %s", session.agent.id)
+            result = {"success": False, "error": str(exc)}
         await _send(session.ws, {
             "type": "outbound_result", "requestId": frame.get("requestId"), "result": result,
         })
