@@ -25,6 +25,11 @@ from mhg.transcripts import Transcripts
 
 logger = logging.getLogger(__name__)
 
+# Hermes holds its relay re-dial for up to 60s after asking to sleep, but only starts that
+# timer after a 1s dormant back-off. Freezing it before then runs the whole 60s after every
+# resume; waiting a little longer lets the hold expire while the container is paused.
+HERMES_REDIAL_SETTLE_S = 2.0
+
 
 @dataclass
 class Services:
@@ -39,7 +44,7 @@ class Services:
 
 def build_services(settings: Settings, driver: MachineDriver, http_post: HttpPost) -> Services:
     registry = Registry(settings.agents)
-    lifecycle = Lifecycle(registry, driver)
+    lifecycle = Lifecycle(registry, driver, suspend_settle_s=HERMES_REDIAL_SETTLE_S)
     transcripts = Transcripts()
     relay_secrets = {a.id: settings.secret(a.id, RELAY) for a in settings.agents}
     relay = RelayHub(registry, lifecycle, transcripts, secret_for=relay_secrets.get)

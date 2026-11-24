@@ -20,10 +20,17 @@ class SuspendError(Exception):
 
 
 class Lifecycle:
-    def __init__(self, registry: Registry, driver: MachineDriver, wake_timeout_s: float = 120.0):
+    def __init__(
+        self,
+        registry: Registry,
+        driver: MachineDriver,
+        wake_timeout_s: float = 120.0,
+        suspend_settle_s: float = 0.0,
+    ):
         self._registry = registry
         self._driver = driver
         self._wake_timeout_s = wake_timeout_s
+        self._suspend_settle_s = suspend_settle_s
         self._waking: dict[str, asyncio.Task] = {}
 
     async def sync_from_machines(self) -> None:
@@ -45,6 +52,7 @@ class Lifecycle:
         return task
 
     async def sleep(self, agent: AgentRuntime) -> bool:
+        await asyncio.sleep(self._suspend_settle_s)
         if agent.state != State.DRAINING or agent.buffer or agent.wake_requested:
             self._registry.log(agent.id, "sleep", f"refused (state={agent.state})")
             return False

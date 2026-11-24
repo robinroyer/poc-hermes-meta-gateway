@@ -165,3 +165,21 @@ async def test_routes_suspend_failure_returns_502(aiohttp_client, agent_configs)
     response = await client.post("/sleep/agent-a?token=tok-agent-a")
     assert response.status == 502
     assert agent.state == State.ERROR
+
+
+async def test_sleep_settles_before_suspending_and_refuses_work_that_arrived_meanwhile(
+    agent_configs,
+):
+    registry = Registry(agent_configs)
+    driver = FakeDriver({"agent-a": MachineStatus.RUNNING})
+    lifecycle = Lifecycle(registry, driver, suspend_settle_s=0.05)
+    agent = registry.get("agent-a")
+    agent.state = State.DRAINING
+
+    sleeping = asyncio.create_task(lifecycle.sleep(agent))
+    await asyncio.sleep(0.01)
+    assert driver.calls == []  # still settling
+    agent.wake_requested = True  # e.g. a message buffered during the settle window
+
+    assert await sleeping is False
+    assert driver.calls == []
