@@ -29,3 +29,10 @@ def test_echo_ignores_notes_hermes_injects_into_the_user_turn():
             "[System note: This is the user's very first message ever.\nMore.]")
     body = {"model": "agent-a", "messages": [{"role": "user", "content": text}]}
     assert reply_for(body) == "[agent-a] reçu : bonjour"
+
+
+def test_echo_of_a_cron_run_is_the_job_prompt():
+    text = ("[IMPORTANT: You are running as a scheduled cron job. DELIVERY: ...]\n\n"
+            "[CURRENT RUN TIME: Tuesday, 2026-11-24 18:44 UTC]\n\nDis bonjour")
+    body = {"model": "agent-a", "messages": [{"role": "user", "content": text}]}
+    assert reply_for(body) == "[agent-a] reçu : Dis bonjour"

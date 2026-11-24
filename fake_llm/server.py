@@ -9,8 +9,8 @@ import uuid
 from aiohttp import web
 
 MAX_ECHO = 300
-# Hermes adds ephemeral paragraphs like "[System note: ...]" to the user turn sent to the LLM.
-HERMES_NOTE_PREFIXES = ("[System note:", "[Runtime note:")
+# Paragraphs Hermes adds around the user text it sends to the LLM (notes, cron run preamble).
+HERMES_NOTE_PREFIXES = ("[System note:", "[Runtime note:", "[IMPORTANT:", "[CURRENT RUN TIME:")
 
 
 def _text_of(content) -> str:
