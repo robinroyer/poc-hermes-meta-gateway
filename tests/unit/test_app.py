@@ -5,7 +5,7 @@ from pathlib import Path
 import aiohttp
 from aiohttp.test_utils import TestServer
 
-from mhg.app import build_http_app, build_https_app, build_services
+from mhg.app import build_http_app, build_https_app, build_services, main
 from mhg.config import NOUS, RELAY, WAKE, AgentConfig, Settings
 from mhg.machines.base import MachineStatus
 from mhg.machines.fake import FakeDriver
@@ -65,3 +65,16 @@ async def test_message_wakes_target_then_idle_sleep(aiohttp_client, tmp_path):
     nas = await http.get("/api/agent-cron/list", headers={"Authorization": f"Bearer {s.secret('agent-a', NOUS)}"})
     assert (await nas.json()) == {"armed": []}
     assert (await http.get("/api/admin/state")).status == 200
+
+
+def test_gateway_binds_loopback_by_default(monkeypatch):
+    bound = {}
+
+    async def fake_serve(settings, driver, host):
+        bound["host"] = host
+
+    monkeypatch.setattr("mhg.app.serve", fake_serve)
+    monkeypatch.setattr("mhg.app.load_settings", lambda *_: None)
+    monkeypatch.setattr("mhg.app.DockerDriver", lambda mode: None)
+    main([])
+    assert bound["host"] == "127.0.0.1"

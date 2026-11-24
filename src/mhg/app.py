@@ -30,6 +30,9 @@ logger = logging.getLogger(__name__)
 # resume; waiting a little longer lets the hold expire while the container is paused.
 HERMES_REDIAL_SETTLE_S = 2.0
 
+# Hermes runs on the host network and reaches the gateway over loopback.
+DEFAULT_HOST = "127.0.0.1"
+
 
 @dataclass
 class Services:
@@ -84,7 +87,7 @@ def _json_poster(session: aiohttp.ClientSession) -> HttpPost:
     return post
 
 
-async def serve(settings: Settings, driver: MachineDriver, host: str = "0.0.0.0") -> None:
+async def serve(settings: Settings, driver: MachineDriver, host: str = DEFAULT_HOST) -> None:
     tls = ensure_tls(settings.state_dir)
     async with aiohttp.ClientSession() as session:
         services = build_services(settings, driver, _json_poster(session))
@@ -111,7 +114,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--agents", type=Path, default=Path("agents.yaml"))
     parser.add_argument("--state-dir", type=Path, default=Path(".mhg"))
     parser.add_argument("--mode", choices=["pause", "stop"], default="pause")
-    parser.add_argument("--host", default="0.0.0.0")
+    parser.add_argument("--host", default=DEFAULT_HOST)
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     settings = load_settings(args.agents, args.state_dir)
