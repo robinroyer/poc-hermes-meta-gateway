@@ -116,3 +116,7 @@ def main(argv: list[str] | None = None) -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     settings = load_settings(args.agents, args.state_dir)
     asyncio.run(serve(settings, DockerDriver(mode=args.mode), host=args.host))
+
+
+if __name__ == "__main__":
+    main()
