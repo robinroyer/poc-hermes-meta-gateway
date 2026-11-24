@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -14,7 +15,8 @@ from aiohttp import web
 from mhg.admin import add_admin_routes
 from mhg.channel import ChannelService
 from mhg.chronos import ChronosNas, HttpPost, JwtSigner
-from mhg.config import NOUS, RELAY, WAKE, Settings, load_settings
+from mhg.config import API, NOUS, RELAY, WAKE, Settings, load_settings
+from mhg.hermes_jobs import HermesJobsClient
 from mhg.lifecycle import Lifecycle
 from mhg.machines.base import MachineDriver
 from mhg.machines.docker import DockerDriver
@@ -43,23 +45,31 @@ class Services:
     channel: ChannelService
     transcripts: Transcripts
     driver: MachineDriver
+    jobs: HermesJobsClient | None = None
 
 
-def build_services(settings: Settings, driver: MachineDriver, http_post: HttpPost) -> Services:
+def build_services(
+    settings: Settings,
+    driver: MachineDriver,
+    http_post: HttpPost,
+    session_getter: Callable[[], aiohttp.ClientSession] | None = None,
+) -> Services:
     registry = Registry(settings.agents)
     lifecycle = Lifecycle(registry, driver, suspend_settle_s=HERMES_REDIAL_SETTLE_S)
     transcripts = Transcripts()
     relay_secrets = {a.id: settings.secret(a.id, RELAY) for a in settings.agents}
     relay = RelayHub(registry, lifecycle, transcripts, secret_for=relay_secrets.get)
     agent_by_token = {settings.secret(a.id, NOUS): a.id for a in settings.agents}
+    jobs = HermesJobsClient(session_getter, lambda agent_id: settings.secret(agent_id, API)) \
+        if session_getter else None
     chronos = ChronosNas(
         registry, lifecycle, JwtSigner.load_or_create(settings.state_dir / "jwt.pem"),
         portal_url=settings.portal_url,
         agent_for_token=lambda token: registry.find(agent_by_token.get(token, "")),
-        http_post=http_post,
+        http_post=http_post, jobs=jobs, store_path=settings.state_dir / "chronos.json",
     )
     channel = ChannelService(registry, relay, transcripts)
-    return Services(registry, lifecycle, relay, chronos, channel, transcripts, driver)
+    return Services(registry, lifecycle, relay, chronos, channel, transcripts, driver, jobs)
 
 
 def build_http_app(settings: Settings, services: Services) -> web.Application:
@@ -90,8 +100,9 @@ def _json_poster(session: aiohttp.ClientSession) -> HttpPost:
 async def serve(settings: Settings, driver: MachineDriver, host: str = DEFAULT_HOST) -> None:
     tls = ensure_tls(settings.state_dir)
     async with aiohttp.ClientSession() as session:
-        services = build_services(settings, driver, _json_poster(session))
+        services = build_services(settings, driver, _json_poster(session), lambda: session)
         await services.lifecycle.sync_from_machines()
+        services.chronos.restore()
         runners = []
         for app, port, ssl_context in (
             (build_http_app(settings, services), settings.http_port, None),

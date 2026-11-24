@@ -1,12 +1,14 @@
 import asyncio
 import ssl
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import aiohttp
+from aiohttp import web
 from aiohttp.test_utils import TestServer
 
 from mhg.app import build_http_app, build_https_app, build_services, main
-from mhg.config import NOUS, RELAY, WAKE, AgentConfig, Settings
+from mhg.config import API, NOUS, RELAY, WAKE, AgentConfig, Settings
 from mhg.machines.base import MachineStatus
 from mhg.machines.fake import FakeDriver
 from mhg.registry import State
@@ -78,3 +80,41 @@ def test_gateway_binds_loopback_by_default(monkeypatch):
     monkeypatch.setattr("mhg.app.DockerDriver", lambda mode: None)
     main([])
     assert bound["host"] == "127.0.0.1"
+
+
+def test_services_have_no_jobs_client_without_a_session_getter(tmp_path):
+    services = build_services(settings(tmp_path), FakeDriver({}), no_post)
+    assert services.jobs is None
+
+
+async def test_jobs_client_authenticates_with_the_agent_api_secret(aiohttp_server, tmp_path):
+    seen = []
+
+    async def get_job(request):
+        seen.append(request.headers["Authorization"])
+        return web.json_response({"job": {"id": "abc123def456"}})
+
+    app = web.Application()
+    app.router.add_get("/api/jobs/{job_id}", get_job)
+    server = await aiohttp_server(app)
+    s = Settings(agents=(AgentConfig("agent-a", "bot-a", "alice", server.port),),
+                 master_key=b"m" * 32, state_dir=tmp_path)
+    async with aiohttp.ClientSession() as session:
+        services = build_services(s, FakeDriver({}), no_post, session_getter=lambda: session)
+        await services.jobs.get(services.registry.get("agent-a"), "abc123def456")
+    assert seen == [f"Bearer {s.secret('agent-a', API)}"]
+
+
+async def test_catalogue_survives_a_gateway_restart(aiohttp_client, tmp_path):
+    s = settings(tmp_path)
+    token = {"Authorization": f"Bearer {s.secret('agent-a', NOUS)}"}
+    first = build_services(s, FakeDriver({}), no_post)
+    client = await aiohttp_client(build_http_app(s, first))
+    fire_at = (datetime.now(UTC) + timedelta(hours=1)).isoformat()
+    await client.post("/api/agent-cron/provision", headers=token, json={
+        "job_id": "j1", "fire_at": fire_at, "agent_callback_url": "http://127.0.0.1:18641"})
+    second = build_services(s, FakeDriver({}), no_post)
+    second.chronos.restore()
+    assert [job.job_id for job in second.chronos.all_jobs()] == ["j1"]
+    for job in (*first.chronos.all_jobs(), *second.chronos.all_jobs()):
+        job.task.cancel()

@@ -8,10 +8,11 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import time
 import uuid
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import urlparse
@@ -23,6 +24,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from jwt.algorithms import RSAAlgorithm
 
+from mhg.hermes_jobs import CronMeta, HermesJobsClient
 from mhg.lifecycle import Lifecycle
 from mhg.registry import AgentRuntime, Registry, State
 
@@ -72,10 +74,22 @@ class ArmedJob:
     fire_at_text: str = ""
     firing: bool = False
     task: asyncio.Task | None = field(default=None, repr=False)
+    meta: CronMeta | None = None
+    last_fire_at: str | None = None
+    last_status: str | None = None
 
     def __post_init__(self) -> None:
         # Hermes compares fire_at by string equality, so the wire text is kept verbatim.
         self.fire_at_text = self.fire_at_text or self.fire_at.isoformat()
+
+
+@dataclass
+class _Memo:
+    """What the catalogue keeps about a job that is not armed right now."""
+
+    meta: CronMeta | None = None
+    last_fire_at: str | None = None
+    last_status: str | None = None
 
 
 def _parse_fire_at(text: str) -> datetime:
@@ -118,6 +132,24 @@ def _parse_provision(body: dict) -> tuple[str, str, datetime, str]:
     return job_id, fire_at_text, fire_at, callback_url
 
 
+def _job_to_row(job: ArmedJob) -> dict:
+    return {
+        "agent_id": job.agent_id, "job_id": job.job_id, "fire_at_text": job.fire_at_text,
+        "schedule_id": job.schedule_id, "callback_url": job.callback_url,
+        "meta": asdict(job.meta) if job.meta else None,
+        "last_fire_at": job.last_fire_at, "last_status": job.last_status,
+    }
+
+
+def _job_from_row(row: dict) -> ArmedJob:
+    return ArmedJob(
+        row["agent_id"], row["job_id"], _parse_fire_at(row["fire_at_text"]), row["schedule_id"],
+        row["callback_url"], row["fire_at_text"],
+        meta=CronMeta(**row["meta"]) if row["meta"] else None,
+        last_fire_at=row["last_fire_at"], last_status=row["last_status"],
+    )
+
+
 class ChronosNas:
     def __init__(
         self,
@@ -131,6 +163,8 @@ class ChronosNas:
         retry_delay_s: float = 5.0,
         max_attempts: int = 24,
         wake_timeout_s: float = 120.0,
+        jobs: HermesJobsClient | None = None,
+        store_path: Path | None = None,
     ) -> None:
         self._registry = registry
         self._lifecycle = lifecycle
@@ -141,11 +175,40 @@ class ChronosNas:
         self._retry_delay_s = retry_delay_s
         self._max_attempts = max_attempts
         self._wake_timeout_s = wake_timeout_s
+        self._jobs = jobs
+        self._store_path = store_path
         self._armed: dict[tuple[str, str], ArmedJob] = {}
+        self._memos: dict[tuple[str, str], _Memo] = {}
+        self._enrichments: set[asyncio.Task] = set()
 
     def armed_for(self, agent_id: str) -> list[ArmedJob]:
         jobs = [job for (owner, _), job in self._armed.items() if owner == agent_id]
         return sorted(jobs, key=lambda job: job.fire_at)
+
+    def all_jobs(self) -> list[ArmedJob]:
+        return sorted(self._armed.values(), key=lambda job: (job.agent_id, job.fire_at))
+
+    def remember_meta(self, agent_id: str, meta: CronMeta) -> None:
+        key = (agent_id, meta.job_id)
+        target = self._armed.get(key) or self._memos.setdefault(key, _Memo())
+        target.meta = meta
+        self._persist()
+
+    def forget(self, agent_id: str, job_id: str) -> None:
+        self._drop(agent_id, job_id)
+        self._registry.log(agent_id, "cron.forget", job_id)
+
+    def restore(self) -> None:
+        if self._store_path is None or not self._store_path.exists():
+            return
+        for row in json.loads(self._store_path.read_text()):
+            if self._registry.find(row["agent_id"]) is None:
+                logger.warning("chronos: skipping persisted job %s of unknown agent %s",
+                               row["job_id"], row["agent_id"])
+                continue
+            job = _job_from_row(row)
+            self._arm(job)
+            self._registry.log(job.agent_id, "cron.restore", f"{job.job_id} @ {job.fire_at_text}")
 
     def add_routes(self, app: web.Application) -> None:
         app.router.add_post("/api/agent-cron/provision", self._provision)
@@ -163,20 +226,27 @@ class ChronosNas:
     async def _provision(self, request: web.Request) -> web.Response:
         agent = self._caller(request)
         job_id, fire_at_text, fire_at, callback_url = _parse_provision(await _json_object(request))
-        existing = self._armed.get((agent.id, job_id))
+        key = (agent.id, job_id)
+        existing = self._armed.get(key)
         if existing and existing.fire_at_text == fire_at_text:
             return web.json_response({"schedule_id": existing.schedule_id})
         job = ArmedJob(agent.id, job_id, fire_at, uuid.uuid4().hex, callback_url, fire_at_text)
+        previous = existing or self._memos.pop(key, None)
+        if previous:
+            job.meta, job.last_fire_at, job.last_status = (
+                previous.meta, previous.last_fire_at, previous.last_status)
         self._disarm(agent.id, job_id)
-        self._armed[(agent.id, job.job_id)] = job
-        job.task = asyncio.create_task(self._fire_when_due(job))
+        self._arm(job)
+        self._persist()
         self._registry.log(agent.id, "cron.provision", f"{job.job_id} @ {job.fire_at.isoformat()}")
+        if job.meta is None:
+            self._start_enrichment(job)
         return web.json_response({"schedule_id": job.schedule_id})
 
     async def _cancel(self, request: web.Request) -> web.Response:
         agent = self._caller(request)
         job_id = _required_str(await _json_object(request), "job_id")
-        job = self._disarm(agent.id, job_id)
+        job = self._drop(agent.id, job_id)
         if job:
             note = " (already firing, fire continues)" if job.firing else ""
             self._registry.log(agent.id, "cron.cancel", job_id + note)
@@ -191,11 +261,59 @@ class ChronosNas:
     async def _jwks(self, _: web.Request) -> web.Response:
         return web.json_response(self._signer.jwks())
 
+    def _arm(self, job: ArmedJob) -> None:
+        self._armed[(job.agent_id, job.job_id)] = job
+        job.task = asyncio.create_task(self._fire_when_due(job))
+
     def _disarm(self, agent_id: str, job_id: str) -> ArmedJob | None:
         job = self._armed.pop((agent_id, job_id), None)
         if job and job.task and not job.firing:
             job.task.cancel()
         return job
+
+    def _drop(self, agent_id: str, job_id: str) -> ArmedJob | None:
+        job = self._disarm(agent_id, job_id)
+        self._memos.pop((agent_id, job_id), None)
+        self._persist()
+        return job
+
+    def _persist(self) -> None:
+        if self._store_path is None:
+            return
+        rows = [_job_to_row(job) for job in self.all_jobs()]
+        scratch = self._store_path.with_suffix(".tmp")
+        scratch.write_text(json.dumps(rows, indent=2))
+        os.replace(scratch, self._store_path)
+
+    def _start_enrichment(self, job: ArmedJob) -> None:
+        if self._jobs is None:
+            return
+        task = asyncio.create_task(self._enrich(job.agent_id, job.job_id))
+        self._enrichments.add(task)
+        task.add_done_callback(self._enrichments.discard)
+
+    async def _enrich(self, agent_id: str, job_id: str) -> None:
+        try:
+            meta = await self._jobs.get(self._registry.get(agent_id), job_id)
+        except Exception as exc:
+            logger.exception("chronos: metadata fetch of %s for %s failed", job_id, agent_id)
+            self._registry.log(agent_id, "error", f"cron {job_id}: metadata fetch failed: {exc!r}")
+            return
+        if meta is None:
+            self._registry.log(agent_id, "error", f"cron {job_id}: unknown to Hermes, no metadata")
+            return
+        job = self._armed.get((agent_id, job_id))
+        if job and job.meta is None:
+            job.meta = meta
+            self._persist()
+            self._registry.log(agent_id, "cron.meta", f"{job_id}: {meta.name}")
+
+    def _record_fire(self, job: ArmedJob, status: str) -> None:
+        job.last_fire_at, job.last_status = job.fire_at_text, status
+        current = self._armed.get((job.agent_id, job.job_id))
+        if current is not None and current is not job:
+            current.last_fire_at, current.last_status = job.last_fire_at, status
+        self._persist()
 
     async def _fire_when_due(self, job: ArmedJob) -> None:
         delay = (job.fire_at - datetime.now(UTC)).total_seconds()
@@ -207,10 +325,13 @@ class ChronosNas:
         except Exception as exc:
             logger.exception("chronos: fire of %s for %s failed", job.job_id, job.agent_id)
             self._registry.log(job.agent_id, "error", f"cron {job.job_id}: fire failed: {exc!r}")
+            self._record_fire(job, "failed")
         finally:
             key = (job.agent_id, job.job_id)
             if self._armed.get(key) is job:
                 del self._armed[key]
+                self._memos[key] = _Memo(job.meta, job.last_fire_at, job.last_status)
+                self._persist()
 
     async def fire(self, job: ArmedJob) -> None:
         agent = self._registry.get(job.agent_id)
@@ -218,9 +339,9 @@ class ChronosNas:
         self._lifecycle.ensure_awake(agent, f"cron {job.job_id}")
         if not await self._registry.wait_for_state(agent, State.RUNNING, self._wake_timeout_s):
             self._registry.log(agent.id, "error", f"cron {job.job_id}: agent not running, trying anyway")
-        await self._post_fire(agent, job)
+        self._record_fire(job, await self._post_fire(agent, job))
 
-    async def _post_fire(self, agent: AgentRuntime, job: ArmedJob) -> None:
+    async def _post_fire(self, agent: AgentRuntime, job: ArmedJob) -> str:
         url = job.callback_url.rstrip("/") + "/api/cron/fire"
         body = {"job_id": job.job_id, "fire_at": job.fire_at_text}
         for attempt in range(1, self._max_attempts + 1):
@@ -233,10 +354,11 @@ class ChronosNas:
                 detail = str(status)
             if status in _DONE:
                 self._registry.log(agent.id, "cron.fired", f"{job.job_id} → {status}")
-                return
+                return f"accepted {status}"
             if status in _FATAL:
                 self._registry.log(agent.id, "error", f"cron {job.job_id} refused: {status}")
-                return
+                return f"refused {status}"
             self._registry.log(agent.id, "cron.retry", f"{job.job_id} attempt {attempt}: {detail}")
             await asyncio.sleep(self._retry_delay_s)
         self._registry.log(agent.id, "error", f"cron {job.job_id}: gave up")
+        return "gave up"
