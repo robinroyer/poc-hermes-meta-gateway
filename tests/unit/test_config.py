@@ -17,3 +17,17 @@ def test_secrets_are_distinct_per_agent_and_purpose():
     assert derive_secret(key, "agent-a", RELAY) != derive_secret(key, "agent-b", RELAY)
     assert derive_secret(key, "agent-a", RELAY) != derive_secret(key, "agent-a", NOUS)
     assert derive_secret(key, "agent-a", RELAY) == derive_secret(key, "agent-a", RELAY)
+
+
+def test_gateway_ports_come_from_the_optional_gateway_section(tmp_path: Path):
+    agents = "agents:\n  - {id: agent-a, bot_id: bot-a, owner: alice, api_port: 18641}\n"
+    with_section = tmp_path / "with.yaml"
+    with_section.write_text(agents + "gateway:\n  http_port: 18080\n  https_port: 18443\n")
+    without_section = tmp_path / "without.yaml"
+    without_section.write_text(agents)
+
+    configured = load_settings(with_section, tmp_path / "state")
+    defaults = load_settings(without_section, tmp_path / "state")
+
+    assert (configured.http_port, configured.https_port) == (18080, 18443)
+    assert (defaults.http_port, defaults.https_port) == (8080, 8443)

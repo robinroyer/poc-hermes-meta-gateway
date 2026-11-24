@@ -48,7 +48,14 @@ def derive_secret(master_key: bytes, agent_id: str, purpose: str) -> str:
 def load_settings(agents_file: Path, state_dir: Path) -> Settings:
     raw = yaml.safe_load(agents_file.read_text())
     agents = tuple(AgentConfig(**entry) for entry in raw["agents"])
-    return Settings(agents=agents, master_key=_master_key(state_dir), state_dir=state_dir)
+    gateway = raw.get("gateway") or {}
+    return Settings(
+        agents=agents,
+        master_key=_master_key(state_dir),
+        state_dir=state_dir,
+        http_port=gateway.get("http_port", Settings.http_port),
+        https_port=gateway.get("https_port", Settings.https_port),
+    )
 
 
 def _master_key(state_dir: Path) -> bytes:
