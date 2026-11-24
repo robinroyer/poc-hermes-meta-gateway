@@ -1,5 +1,6 @@
 import asyncio
 
+import pytest
 from aiohttp import web
 
 from mhg.lifecycle import Lifecycle, SuspendError
@@ -216,3 +217,49 @@ async def test_sleep_settles_before_suspending_and_refuses_work_that_arrived_mea
 
     assert await sleeping is False
     assert driver.calls == []
+
+
+def sleep_events(registry) -> list[str]:
+    return [e.detail for e in registry.events if e.kind == "idle.sleep"]
+
+
+async def test_accepted_sleep_is_logged(agent_configs):
+    registry, _, lifecycle = make(agent_configs, {"agent-a": MachineStatus.RUNNING})
+    agent = registry.get("agent-a")
+    agent.state = State.DRAINING
+    await lifecycle.sleep(agent)
+    assert sleep_events(registry) == ["accepted (machine suspended)"]
+
+
+async def test_refused_sleep_logs_its_reason(agent_configs):
+    registry, _, lifecycle = make(agent_configs, {"agent-a": MachineStatus.RUNNING})
+    agent = registry.get("agent-a")
+    agent.state = State.RUNNING
+    await lifecycle.sleep(agent)
+    agent.state = State.DRAINING
+    agent.buffer.append(BufferedEvent("b1", {}))
+    await lifecycle.sleep(agent)
+    agent.buffer.clear()
+    agent.wake_requested = True
+    await lifecycle.sleep(agent)
+    assert sleep_events(registry) == [
+        "refused (not draining)", "refused (pending inbound)", "refused (wake requested)"]
+
+
+async def test_failed_suspend_logs_a_refused_sleep(agent_configs):
+    registry, driver, lifecycle = make(agent_configs, {"agent-a": MachineStatus.RUNNING})
+    agent = registry.get("agent-a")
+    agent.state = State.DRAINING
+    driver.fail_on.add("suspend")
+    with pytest.raises(SuspendError):
+        await lifecycle.sleep(agent)
+    assert [d.split(":")[0] for d in sleep_events(registry)] == ["refused (suspend failed"]
+
+
+async def test_wake_url_call_is_logged(aiohttp_client, agent_configs):
+    registry, _, lifecycle = make(agent_configs, {"agent-a": MachineStatus.RUNNING})
+    app = web.Application()
+    lifecycle.add_routes(app, token_for=lambda agent_id: f"tok-{agent_id}")
+    client = await aiohttp_client(app)
+    await client.get("/wake/agent-a?token=tok-agent-a")
+    assert [e.detail for e in registry.events if e.kind == "idle.wake_url"] == ["wake URL called"]

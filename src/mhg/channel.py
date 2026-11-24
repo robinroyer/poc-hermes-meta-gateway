@@ -42,7 +42,7 @@ class ChannelService:
         if agent is None:
             return 404, {"error": f"unknown bot {bot_id}"}
         if user_id != agent.config.owner:
-            self._registry.log(agent.id, "rejected", f"{user_id} is not the owner of {bot_id}")
+            self._registry.log(agent.id, "channel.rejected", f"{user_id} is not the owner of {bot_id} (message)")
             return 403, {"error": f"{user_id} n'est pas autorisé à parler à {bot_id}"}
         message = self._transcripts.append(bot_id, user_id, "user", text)
         await self._relay.deliver(agent, message_event(message.id, user_id, text))

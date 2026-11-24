@@ -15,8 +15,9 @@ from typing import Protocol
 from aiohttp import WSMsgType, web
 
 from mhg.lifecycle import Lifecycle
-from mhg.registry import AgentRuntime, BufferedEvent, Registry, State
+from mhg.registry import AgentRuntime, BufferedEvent, Registry, State, clip
 from mhg.relay_auth import verify_upgrade_token
+from mhg.transcripts import reply_text
 
 logger = logging.getLogger(__name__)
 
@@ -86,10 +87,17 @@ class RelayHub:
         self._registry.touch(agent)
         session = self._sessions.get(agent.id)
         if session and session.live and await self._try_send_live(session, event):
+            self._log_message(agent, event, "live")
             return
         agent.buffer.append(BufferedEvent(uuid.uuid4().hex, event))
-        self._registry.log(agent.id, "buffered", f"{len(agent.buffer)} pending")
+        self._log_message(agent, event, "buffered")
         self._lifecycle.ensure_awake(agent, "message")
+
+    def _log_message(self, agent: AgentRuntime, event: dict, outcome: str) -> None:
+        user = event["source"]["user_id"]
+        text = clip(event.get("text", ""))
+        self._registry.log(agent.id, "channel.message",
+                           f"{user} → {agent.config.bot_id}: {text} ({outcome})")
 
     async def _try_send_live(self, session: _Session, event: dict) -> bool:
         try:
@@ -140,6 +148,7 @@ class RelayHub:
         del self._sessions[agent.id]
         if agent.state in (State.RUNNING, State.STARTING):
             self._registry.set_state(agent, State.STARTING, "relay socket closed")
+        self._registry.log(agent.id, "relay.closed", f"socket closed (state: {agent.state})")
 
     async def _on_text(self, session: _Session, data: str) -> None:
         for line in data.splitlines():
@@ -166,7 +175,7 @@ class RelayHub:
             await session.ws.close(code=CLOSE_WRONG_BOT, message=b"bot mismatch")
             return
         await _send(session.ws, {"type": "descriptor", "descriptor": DESCRIPTOR})
-        self._registry.log(agent.id, "relay", "handshake")
+        self._registry.log(agent.id, "relay.connected", f"handshake ({agent.config.bot_id})")
         await self._drain_next(session)
 
     async def _drain_next(self, session: _Session) -> None:
@@ -189,7 +198,7 @@ class RelayHub:
         if not agent.buffer or agent.buffer[0].buffer_id != buffer_id:
             return
         agent.buffer.pop(0)
-        self._registry.log(agent.id, "drained", buffer_id[:8])
+        self._registry.log(agent.id, "relay.drained", buffer_id[:8])
         await self._drain_next(session)
 
     async def _on_outbound(self, session: _Session, frame: dict) -> None:
@@ -200,14 +209,24 @@ class RelayHub:
         except Exception as exc:  # a faulty sink must not kill the relay session
             logger.exception("relay: outbound sink failed for %s", session.agent.id)
             result = {"success": False, "error": str(exc)}
+        self._log_reply(session.agent, action, result)
         await _send(session.ws, {
             "type": "outbound_result", "requestId": frame.get("requestId"), "result": result,
         })
+
+    def _log_reply(self, agent: AgentRuntime, action: object, result: dict) -> None:
+        text = reply_text(action) if isinstance(action, dict) else None
+        if text is None or not result.get("success"):
+            return
+        chat_id = action.get("chat_id", "")
+        self._registry.log(agent.id, "channel.reply",
+                           f"{agent.config.bot_id} → {chat_id}: {clip(text)}")
 
     async def _on_going_idle(self, session: _Session, frame: dict) -> None:
         session.live, session.idle = False, True
         self._registry.set_state(session.agent, State.DRAINING, "going_idle")
         await _send(session.ws, {"type": "going_idle_ack"})
+        self._registry.log(session.agent.id, "idle.going_idle", "Hermes announced idle (ack sent)")
 
     async def _on_interrupt(self, session: _Session, frame: dict) -> None:
         self._registry.log(session.agent.id, "interrupt", str(frame.get("session_key")))

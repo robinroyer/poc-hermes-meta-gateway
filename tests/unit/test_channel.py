@@ -50,7 +50,8 @@ async def test_non_owner_is_refused_without_waking(env):
     assert resp.status == 403
     assert driver.calls == [] and registry.get("agent-a").buffer == []
     assert registry.get("agent-a").state == State.SUSPENDED
-    assert registry.events[-1].kind == "rejected"
+    assert registry.events[-1].kind == "channel.rejected"
+    assert registry.events[-1].detail == "bob is not the owner of bot-a (message)"
 
 
 async def test_unknown_bot_and_bad_body(env):

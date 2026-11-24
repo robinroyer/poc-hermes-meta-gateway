@@ -12,6 +12,12 @@ from enum import StrEnum
 from mhg.config import AgentConfig
 
 
+def clip(text: str, limit: int = 60) -> str:
+    """One-line excerpt for event details."""
+    flat = " ".join(text.split())
+    return flat if len(flat) <= limit else flat[: limit - 1] + "…"
+
+
 class State(StrEnum):
     STOPPED = "stopped"
     STARTING = "starting"

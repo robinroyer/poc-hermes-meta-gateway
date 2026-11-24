@@ -21,6 +21,10 @@ def event(text: str) -> dict:
                        "user_id": "alice", "user_name": "alice"}}
 
 
+def logged(registry, kind: str) -> list[str]:
+    return [e.detail for e in registry.events if e.kind == kind]
+
+
 async def wait_until(condition, timeout: float = 2.0) -> None:
     async with asyncio.timeout(timeout):
         while not condition():
@@ -241,3 +245,94 @@ async def test_late_ack_after_going_idle_pops_the_entry_but_does_not_resume_the_
     assert [b.event["text"] for b in agent.buffer] == ["two"]  # receipt honoured: no replay of "one"
     assert agent.state == State.DRAINING
     assert not hub._sessions["agent-a"].live
+
+
+async def test_live_message_is_logged_as_channel_message(env):
+    registry, _, hub, _, client = env
+    hermes = FakeHermes(client, "agent-a", "sa", "bot-a")
+    await hermes.connect()
+    await hermes.handshake()
+    await hub.deliver(registry.get("agent-a"), event("bonjour"))
+    assert logged(registry, "channel.message") == ["alice → bot-a: bonjour (live)"]
+
+
+async def test_buffered_message_is_logged_once_as_channel_message(env):
+    registry, _, hub, _, _ = env
+    await hub.deliver(registry.get("agent-a"), event("one"))
+    assert logged(registry, "channel.message") == ["alice → bot-a: one (buffered)"]
+    assert logged(registry, "buffered") == []
+
+
+async def test_long_message_text_is_clipped_to_sixty_characters(env):
+    registry, _, hub, _, _ = env
+    await hub.deliver(registry.get("agent-a"), event("x" * 100 + "\nsecond line"))
+    detail = logged(registry, "channel.message")[0]
+    clipped = detail.removeprefix("alice → bot-a: ").removesuffix(" (buffered)")
+    assert len(clipped) == 60 and "\n" not in clipped
+
+
+async def test_handshake_is_logged_as_relay_connected(env):
+    registry, _, _, _, client = env
+    hermes = FakeHermes(client, "agent-a", "sa", "bot-a")
+    await hermes.connect()
+    await hermes.handshake()
+    assert logged(registry, "relay.connected") == ["handshake (bot-a)"]
+
+
+async def test_socket_close_is_logged_with_the_resulting_state(env):
+    registry, _, _, _, client = env
+    hermes = FakeHermes(client, "agent-a", "sa", "bot-a")
+    await hermes.connect()
+    await hermes.handshake()
+    await hermes.ws.close()
+    await wait_until(lambda: logged(registry, "relay.closed"))
+    assert logged(registry, "relay.closed") == ["socket closed (state: starting)"]
+
+
+async def test_acknowledged_replay_is_logged_as_relay_drained(env):
+    registry, _, hub, _, client = env
+    agent = registry.get("agent-a")
+    await hub.deliver(agent, event("one"))
+    hermes = FakeHermes(client, "agent-a", "sa", "bot-a")
+    await hermes.connect()
+    await hermes.handshake()
+    first = await hermes.recv()
+    await hermes.send({"type": "inbound_ack", "bufferId": first["bufferId"]})
+    await wait_until(lambda: logged(registry, "relay.drained"))
+    assert logged(registry, "relay.drained") == [first["bufferId"][:8]]
+
+
+async def test_going_idle_is_logged_once_the_ack_is_sent(env):
+    registry, _, _, _, client = env
+    hermes = FakeHermes(client, "agent-a", "sa", "bot-a")
+    await hermes.connect()
+    await hermes.handshake()
+    await hermes.send({"type": "going_idle"})
+    await hermes.recv()
+    assert logged(registry, "idle.going_idle") == ["Hermes announced idle (ack sent)"]
+
+
+@pytest.mark.parametrize("action, expected", [
+    ({"op": "send", "chat_id": "alice", "content": "salut"}, "bot-a → alice: salut"),
+    ({"op": "send_media", "chat_id": "alice", "source_url": "http://x/y.png"}, "bot-a → alice: http://x/y.png"),
+    ({"op": "prompt", "chat_id": "alice", "content": "ok ?"}, "bot-a → alice: ok ?"),
+])
+async def test_agent_messages_are_logged_as_channel_reply(env, action, expected):
+    registry, _, _, _, client = env
+    hermes = FakeHermes(client, "agent-a", "sa", "bot-a")
+    await hermes.connect()
+    await hermes.handshake()
+    await hermes.send({"type": "outbound", "requestId": "r", "action": action})
+    await hermes.recv()
+    assert logged(registry, "channel.reply") == [expected]
+
+
+async def test_typing_edit_and_chat_info_are_not_logged_as_replies(env):
+    registry, _, _, _, client = env
+    hermes = FakeHermes(client, "agent-a", "sa", "bot-a")
+    await hermes.connect()
+    await hermes.handshake()
+    for op in ("typing", "edit", "get_chat_info"):
+        await hermes.send({"type": "outbound", "requestId": op, "action": {"op": op, "chat_id": "alice"}})
+        await hermes.recv()
+    assert logged(registry, "channel.reply") == []

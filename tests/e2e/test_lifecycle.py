@@ -172,11 +172,11 @@ def test_4_message_wakes_only_its_agent_and_is_delivered_once(fleet):
         ("user", "bonjour"), ("agent", "[agent-a] reçu : bonjour")]
     wakes = wake_events("agent-a", since)
     assert len(wakes) == 1, wakes
-    wake, handshake = wakes[0], events_since("agent-a", since, "relay")[-1]
+    wake, handshake = wakes[0], events_since("agent-a", since, "relay.connected")[-1]
     print(f"\nwake latency after a {paused_for:.0f}s pause: "
           f"wake → relay handshake {handshake['at'] - wake['at']:.2f}s, "
           f"message → reply {messages[1]['at'] - messages[0]['at']:.2f}s")
-    assert len(events_since("agent-a", since, "drained")) == 1
+    assert len(events_since("agent-a", since, "relay.drained")) == 1
     assert not wake_events("agent-b", since) and not wake_events("agent-c", since)
     assert agents()["agent-b"]["state"] == "suspended" and agents()["agent-c"]["state"] == "suspended"
 

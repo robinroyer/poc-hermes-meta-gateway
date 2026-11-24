@@ -14,6 +14,13 @@ from mhg.registry import AgentRuntime
 _MESSAGE_OPS = {"send", "send_media", "prompt"}
 
 
+def reply_text(action: dict) -> str | None:
+    """Text an agent sends to a chat, None when the action is not a message."""
+    if action.get("op") not in _MESSAGE_OPS:
+        return None
+    return action.get("content") or action.get("source_url") or ""
+
+
 @dataclass
 class ChatMessage:
     id: str
@@ -38,8 +45,8 @@ class Transcripts:
     def handle_outbound(self, agent: AgentRuntime, action: dict) -> dict:
         op = action.get("op")
         chat_id = str(action.get("chat_id", ""))
-        if op in _MESSAGE_OPS:
-            text = action.get("content") or action.get("source_url") or ""
+        text = reply_text(action)
+        if text is not None:
             message = self.append(agent.config.bot_id, chat_id, "agent", text)
             return {"success": True, "message_id": message.id}
         if op == "edit":

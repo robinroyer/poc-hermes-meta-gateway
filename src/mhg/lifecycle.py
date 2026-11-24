@@ -57,19 +57,32 @@ class Lifecycle:
 
     async def sleep(self, agent: AgentRuntime) -> bool:
         await asyncio.sleep(self._suspend_settle_s)
-        if agent.state != State.DRAINING or agent.buffer or agent.wake_requested:
-            self._registry.log(agent.id, "sleep", f"refused (state={agent.state})")
+        refusal = self._sleep_refusal(agent)
+        if refusal:
+            self._registry.log(agent.id, "idle.sleep", f"refused ({refusal})")
             return False
         try:
             await self._driver.suspend(agent.id)
         except MachineError as exc:
             self._registry.set_state(agent, State.ERROR, f"suspend failed: {exc}")
+            self._registry.log(agent.id, "idle.sleep", f"refused (suspend failed: {exc})")
             raise SuspendError(f"suspend failed: {exc}") from exc
         self._registry.set_state(agent, State.SUSPENDED, "idle")
+        self._registry.log(agent.id, "idle.sleep", "accepted (machine suspended)")
         # Guard against lost-wakeup race: if work arrived during suspend, wake the agent
         if agent.buffer or agent.wake_requested:
             self.ensure_awake(agent, "work arrived during suspend")
         return True
+
+    @staticmethod
+    def _sleep_refusal(agent: AgentRuntime) -> str | None:
+        if agent.state != State.DRAINING:
+            return "not draining"
+        if agent.buffer:
+            return "pending inbound"
+        if agent.wake_requested:
+            return "wake requested"
+        return None
 
     async def _wake(self, agent: AgentRuntime, reason: str) -> None:
         self._registry.log(agent.id, "wake", reason)
@@ -114,6 +127,7 @@ class Lifecycle:
 
         async def wake(request: web.Request) -> web.Response:
             agent = await authorized_agent(request)
+            self._registry.log(agent.id, "idle.wake_url", "wake URL called")
             self.ensure_awake(agent, "wake url")
             return web.json_response({"ok": True})
 
