@@ -76,9 +76,21 @@ async def test_input_validation(env):
     # Non-dict body (string)
     assert (await client.post("/api/channel/messages", json="x")).status == 400
     # Malformed JSON
-    resp = await client.post("/api/channel/messages", data=b"not json")
+    resp = await client.post("/api/channel/messages", data=b"not json",
+                             headers={"Content-Type": "application/json"})
     assert resp.status == 400
     # Missing transcript params
     assert (await client.get("/api/channel/transcript?bot_id=bot-a")).status == 400
     assert (await client.get("/api/channel/transcript?user_id=alice")).status == 400
     assert (await client.get("/api/channel/transcript")).status == 400
+
+
+async def test_post_without_json_content_type_is_refused(env):
+    registry, driver, client = env
+    body = b'{"bot_id": "bot-a", "user_id": "alice", "text": "forged"}'
+    for content_type in ("text/plain", "application/x-www-form-urlencoded"):
+        resp = await client.post("/api/channel/messages", data=body,
+                                 headers={"Content-Type": content_type})
+        assert resp.status == 415
+    assert (await client.post("/api/channel/messages", data=body)).status == 415
+    assert registry.get("agent-a").buffer == [] and driver.calls == []

@@ -7,6 +7,7 @@ from pathlib import Path
 
 from aiohttp import web
 
+from mhg.http_guards import require_json_content_type
 from mhg.lifecycle import Lifecycle
 from mhg.machines.base import MachineDriver
 from mhg.registry import AgentRuntime, Registry
@@ -42,6 +43,7 @@ def add_admin_routes(
         return web.json_response({"agents": agents, "events": events})
 
     async def wake(request: web.Request) -> web.Response:
+        require_json_content_type(request)
         agent = registry.find(request.match_info["agent_id"])
         if agent is None:
             raise web.HTTPNotFound()

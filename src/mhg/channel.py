@@ -6,6 +6,7 @@ from pathlib import Path
 
 from aiohttp import web
 
+from mhg.http_guards import require_json_content_type
 from mhg.registry import Registry
 from mhg.relay import RelayHub
 from mhg.transcripts import Transcripts
@@ -56,6 +57,7 @@ class ChannelService:
         return web.FileResponse(PAGE)
 
     async def _post(self, request: web.Request) -> web.Response:
+        require_json_content_type(request)
         try:
             body = await request.json()
         except (ValueError, web.HTTPBadRequest):

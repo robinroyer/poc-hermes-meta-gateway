@@ -12,6 +12,8 @@ from mhg.registry import Registry
 from mhg.relay import RelayHub
 from mhg.transcripts import Transcripts
 
+JSON = {"Content-Type": "application/json"}
+
 
 async def test_admin_state_and_wake(aiohttp_client, agent_configs):
     registry = Registry(agent_configs)
@@ -33,7 +35,9 @@ async def test_admin_state_and_wake(aiohttp_client, agent_configs):
     assert state["events"][0]["kind"] == "state"
 
     # Wake endpoint triggers resume
-    assert (await client.post("/api/admin/agents/agent-a/wake")).status == 202
+    assert (await client.post("/api/admin/agents/agent-a/wake")).status == 415
+    assert driver.calls == []
+    assert (await client.post("/api/admin/agents/agent-a/wake", headers=JSON)).status == 202
     await asyncio.sleep(0.05)  # let the wake task run
     assert ("resume", "agent-a") in driver.calls
 
@@ -44,5 +48,5 @@ async def test_admin_state_and_wake(aiohttp_client, agent_configs):
     # Verify there's at least one more event and wake is in the list
     assert any(e["kind"] == "wake" for e in state["events"])
 
-    assert (await client.post("/api/admin/agents/nobody/wake")).status == 404
+    assert (await client.post("/api/admin/agents/nobody/wake", headers=JSON)).status == 404
     assert (await client.get("/admin")).status == 200

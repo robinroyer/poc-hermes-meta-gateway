@@ -18,7 +18,7 @@ const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replac
 document.getElementById("agents").addEventListener("click", async (e) => {
   if (e.target.tagName === "BUTTON") {
     const id = e.target.getAttribute("data-id");
-    await fetch(`/api/admin/agents/${id}/wake`, {method: "POST"});
+    await fetch(`/api/admin/agents/${id}/wake`, {method: "POST", headers: {"Content-Type": "application/json"}});
     refresh();
   }
 });

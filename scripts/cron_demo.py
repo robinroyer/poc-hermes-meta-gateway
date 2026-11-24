@@ -18,7 +18,8 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def _call(api: str, method: str, path: str) -> dict:
-    request = urllib.request.Request(api + path, method=method)
+    request = urllib.request.Request(api + path, method=method,
+                                     headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(request, timeout=10) as response:
         return json.loads(response.read())
 
