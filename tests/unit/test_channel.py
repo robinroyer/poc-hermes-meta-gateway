@@ -48,6 +48,7 @@ async def test_non_owner_is_refused_without_waking(env):
     resp = await client.post("/api/channel/messages",
                              json={"bot_id": "bot-a", "user_id": "bob", "text": "intrus"})
     assert resp.status == 403
+    assert (await resp.json())["error"] == "bob n'est pas autorisé à parler à bot-a"
     assert driver.calls == [] and registry.get("agent-a").buffer == []
     assert registry.get("agent-a").state == State.SUSPENDED
     assert registry.events[-1].kind == "channel.rejected"

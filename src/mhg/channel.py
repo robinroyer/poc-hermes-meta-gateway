@@ -38,7 +38,8 @@ def authorize_owner(registry: Registry, bot_id: str, user_id: str, action: str) 
         raise json_error(web.HTTPNotFound, f"unknown bot {bot_id}")
     if user_id != agent.config.owner:
         registry.log(agent.id, "channel.rejected", f"{user_id} is not the owner of {bot_id} ({action})")
-        raise json_error(web.HTTPForbidden, f"{user_id} n'est pas autorisé à parler à {bot_id}")
+        what = "gérer les crons de" if action.startswith("cron.") else "parler à"
+        raise json_error(web.HTTPForbidden, f"{user_id} n'est pas autorisé à {what} {bot_id}")
     return agent
 
 

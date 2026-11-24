@@ -61,6 +61,10 @@ $("f").onsubmit = async (e) => {
 const cell = (v) => v == null ? "—" : esc(v);
 const when = (iso) => iso ? new Date(iso).toLocaleString() : "—";
 const lastFire = (c) => c.last_fire_at ? `${when(c.last_fire_at)} (${cell(c.last_status)})` : "—";
+// Error pages (415 text, aiohttp 500 HTML) are not JSON: show the HTTP status instead.
+async function bodyOf(resp) {
+  try { return await resp.json(); } catch (e) { return {error: `HTTP ${resp.status} ${resp.statusText}`}; }
+}
 const cronQuery = () => new URLSearchParams({bot_id: $("bot").value, user_id: $("user").value});
 let cronPending = false;
 let cronsRefusedFor = null;  // selection the owner check refused: stop polling it
@@ -69,7 +73,7 @@ async function refreshCrons() {
   if (asked === cronsRefusedFor) return;
   try {
     const resp = await fetch(`/api/channel/crons?${cronQuery()}`);
-    const data = await resp.json();
+    const data = await bodyOf(resp);
     if (asked !== selection()) return;
     if (!resp.ok) {
       if (resp.status === 403) cronsRefusedFor = asked;
@@ -93,7 +97,7 @@ async function changeCrons(request, done) {
   $("cronStatus").textContent = "réveil de l'agent…";
   try {
     const resp = await request();
-    const data = await resp.json();
+    const data = await bodyOf(resp);
     if (resp.ok) done();
     else $("cronErr").textContent = `refusé : ${data.error}`;
   } catch (e) {
