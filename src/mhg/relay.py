@@ -205,7 +205,7 @@ class RelayHub:
         })
 
     async def _on_going_idle(self, session: _Session, frame: dict) -> None:
-        session.live, session.idle, session.in_flight = False, True, None
+        session.live, session.idle = False, True
         self._registry.set_state(session.agent, State.DRAINING, "going_idle")
         await _send(session.ws, {"type": "going_idle_ack"})
 

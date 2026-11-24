@@ -224,19 +224,20 @@ async def test_frames_from_a_replaced_session_are_ignored(env):
     assert transcripts.get("bot-a", "alice") == []
 
 
-async def test_late_ack_after_going_idle_does_not_resume_the_agent(env):
+async def test_late_ack_after_going_idle_pops_the_entry_but_does_not_resume_the_agent(env):
     registry, _, hub, _, client = env
     agent = registry.get("agent-a")
     await hub.deliver(agent, event("one"))
+    await hub.deliver(agent, event("two"))
     hermes = FakeHermes(client, "agent-a", "sa", "bot-a")
     await hermes.connect()
     await hermes.handshake()
     first = await hermes.recv()
     await hermes.send({"type": "going_idle"})
     assert (await hermes.recv())["type"] == "going_idle_ack"
-    assert agent.state == State.DRAINING
     await hermes.send({"type": "inbound_ack", "bufferId": first["bufferId"]})
     await hermes.send({"type": "outbound", "requestId": "sync", "action": {"op": "send"}})
-    assert (await hermes.recv())["type"] == "outbound_result"  # the ack was processed before
+    assert (await hermes.recv())["type"] == "outbound_result"  # nothing else was sent
+    assert [b.event["text"] for b in agent.buffer] == ["two"]  # receipt honoured: no replay of "one"
     assert agent.state == State.DRAINING
     assert not hub._sessions["agent-a"].live
