@@ -176,6 +176,7 @@ class RelayHub:
             return
         await _send(session.ws, {"type": "descriptor", "descriptor": DESCRIPTOR})
         self._registry.log(agent.id, "relay.connected", f"handshake ({agent.config.bot_id})")
+        self._lifecycle.note_connected(agent.id)
         await self._drain_next(session)
 
     async def _drain_next(self, session: _Session) -> None:

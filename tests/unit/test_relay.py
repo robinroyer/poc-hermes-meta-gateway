@@ -338,3 +338,18 @@ async def test_typing_edit_and_chat_info_are_not_logged_as_replies(env):
         await hermes.send({"type": "outbound", "requestId": op, "action": {"op": op, "chat_id": "alice"}})
         await hermes.recv()
     assert logged(registry, "channel.reply") == []
+
+
+async def test_the_relay_handshake_tells_the_lifecycle_the_agent_is_up(aiohttp_client, agent_configs):
+    registry = Registry(agent_configs)
+    lifecycle = Lifecycle(registry, FakeDriver({}), wake_timeout_s=5, min_uptime_s=600)
+    hub = RelayHub(registry, lifecycle, Transcripts(), secret_for=SECRETS.get)
+    app = web.Application()
+    hub.add_routes(app)
+    hermes = FakeHermes(await aiohttp_client(app), "agent-a", "sa", "bot-a")
+    await hermes.connect()
+    await hermes.handshake()
+    agent = registry.get("agent-a")
+    agent.state = State.DRAINING
+    assert not await lifecycle.sleep(agent)
+    assert "minimum uptime" in registry.events[-1].detail

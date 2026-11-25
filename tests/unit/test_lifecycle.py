@@ -326,3 +326,16 @@ async def test_minimum_uptime_does_not_restart_after_a_refused_sleep(agent_confi
     clock.now += 60
     agent.state = State.DRAINING
     assert await lifecycle.sleep(agent)
+
+
+async def test_a_machine_started_outside_the_gateway_counts_its_uptime_from_its_first_connection(
+        agent_configs):
+    registry, _, lifecycle, clock = make_with_min_uptime(agent_configs, {}, min_uptime_s=600)
+    await lifecycle.sync_from_machines()  # absent at boot: started later by someone else
+    agent = registry.get("agent-a")
+    lifecycle.note_connected(agent.id)
+    clock.now += 300
+    lifecycle.note_connected(agent.id)  # a later re-dial keeps the first time
+    agent.state = State.DRAINING
+    assert not await lifecycle.sleep(agent)
+    assert registry.events[-1].detail == "refused (minimum uptime: 5m left)"

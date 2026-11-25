@@ -60,6 +60,11 @@ class Lifecycle:
             if status == MachineStatus.RUNNING:
                 self._up_since[agent.id] = self._clock()  # real start unknown: count from now
 
+    def note_connected(self, agent_id: str) -> None:
+        """The agent's relay connected. A machine the gateway did not power on itself (started by
+        the launcher, or before the gateway) has no known start: its uptime counts from here."""
+        self._up_since.setdefault(agent_id, self._clock())
+
     def ensure_awake(self, agent: AgentRuntime, reason: str) -> asyncio.Task | None:
         if agent.state == State.RUNNING:
             return None
