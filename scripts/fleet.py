@@ -63,6 +63,18 @@ def agent_env(settings: Settings, agent: AgentConfig) -> dict[str, str]:
         # Hermes drops to its own user; remap it to ours so the bind-mounted home stays ours.
         "HERMES_UID": str(os.getuid()),
         "HERMES_GID": str(os.getgid()),
+        **dashboard_env(agent),
+    }
+
+
+def dashboard_env(agent: AgentConfig) -> dict[str, str]:
+    """Hermes' web UI, loopback-only: Hermes requires no sign-in on a loopback bind."""
+    if agent.dashboard_port is None:
+        return {}
+    return {
+        "HERMES_DASHBOARD": "1",
+        "HERMES_DASHBOARD_HOST": LOOPBACK,
+        "HERMES_DASHBOARD_PORT": str(agent.dashboard_port),
     }
 
 

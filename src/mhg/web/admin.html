@@ -13,6 +13,7 @@
   <div class="table-wrap"><table><thead><tr><th>agent</th><th>bot</th><th>propriétaire</th><th>état</th><th>machine</th>
   <th>relay</th><th>en attente</th><th>dernière activité</th><th></th></tr></thead>
   <tbody id="agents"></tbody></table></div>
+  <p id="agentsMsg" class="feedback error"></p>
  </section>
  <section class="card">
   <div class="card-head"><h2>Crons</h2><span class="hint">catalogue Chronos, tous agents</span></div>
@@ -25,7 +26,7 @@
    <select id="category" aria-label="Catégorie">
     <option value="">toutes les catégories</option><option value="channel">channel</option><option value="idle">idle</option>
     <option value="relay">relay</option><option value="cron">cron</option>
-    <option value="state,wake">état / réveil</option><option value="error">error</option></select>
+    <option value="state,wake">état / réveil</option><option value="admin">admin</option><option value="error">error</option></select>
   </div>
   <div id="events" class="events"></div>
  </section>
@@ -46,20 +47,44 @@ const cell = (v) => v == null ? "—" : esc(v);
 const when = (iso) => iso ? new Date(iso).toLocaleString([], {day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit"}) : "—";
 const lastFire = (c) => c.last_fire_at ? `${when(c.last_fire_at)} (${cell(c.last_status)})` : "—";
 $("category").addEventListener("change", renderEvents);
-$("agents").addEventListener("click", async (e) => {
-  if (e.target.tagName === "BUTTON") {
-    const id = e.target.getAttribute("data-id");
-    await fetch(`/api/admin/agents/${id}/wake`, {method: "POST", headers: {"Content-Type": "application/json"}});
-    refresh();
+const uiPending = new Set();  // agents whose web UI is being opened (waking first)
+async function openUi(id) {
+  // Open the tab inside the click so the browser does not block it, then point it at the UI.
+  const tab = window.open("about:blank", "_blank");
+  uiPending.add(id);
+  $("agentsMsg").textContent = "";
+  refresh();
+  try {
+    const resp = await fetch(`/api/admin/agents/${encodeURIComponent(id)}/ui`,
+                             {method: "POST", headers: {"Content-Type": "application/json"}});
+    const data = await resp.json().catch(() => ({error: `HTTP ${resp.status}`}));
+    if (resp.ok && tab) tab.location = data.url;
+    else { if (tab) tab.close(); $("agentsMsg").textContent = `interface de ${id} : ${data.error || "ouverture impossible"}`; }
+  } catch (err) {
+    if (tab) tab.close();
+    $("agentsMsg").textContent = "Erreur réseau";
   }
+  uiPending.delete(id);
+  refresh();
+}
+$("agents").addEventListener("click", async (e) => {
+  const ui = e.target.getAttribute("data-ui");
+  if (ui) return openUi(ui);
+  const id = e.target.getAttribute("data-id");
+  if (!id) return;
+  await fetch(`/api/admin/agents/${encodeURIComponent(id)}/wake`, {method: "POST", headers: {"Content-Type": "application/json"}});
+  refresh();
 });
+const uiButton = (a) => !a.dashboard_url ? "" : uiPending.has(a.id)
+  ? `<button class="ghost" disabled>réveil…</button>`
+  : `<button data-ui="${esc(a.id)}">interface</button>`;
 async function refresh() {
   const {agents, crons, events} = await (await fetch("/api/admin/state")).json();
   $("agents").innerHTML = agents.map(a => `<tr>
     <td><b>${esc(a.id)}</b></td><td class="mono">${esc(a.bot_id)}</td><td>${esc(a.owner)}</td>
     <td><span class="pill s-${esc(a.state)}">${esc(a.state)}</span></td><td class="mono dim">${esc(a.machine)}</td>
     <td>${a.connected ? "connecté" : "<span class='dim'>—</span>"}</td><td>${a.buffered}</td>
-    <td class="dim">${t(a.last_activity)}</td><td><button class="ghost" data-id="${esc(a.id)}">réveiller</button></td></tr>`).join("");
+    <td class="dim">${t(a.last_activity)}</td><td class="actions">${uiButton(a)} <button class="ghost" data-id="${esc(a.id)}">réveiller</button></td></tr>`).join("");
   $("crons").innerHTML = crons.map(c => `<tr><td><b>${esc(c.agent_id)}</b></td><td>${esc(c.owner)}</td>
     <td>${cell(c.name)}</td><td class="mono">${cell(c.schedule)}</td><td class="dim">${when(c.fire_at)}</td>
     <td class="dim">${lastFire(c)}</td><td class="mono dim">${esc(c.job_id)}</td></tr>`).join("") ||

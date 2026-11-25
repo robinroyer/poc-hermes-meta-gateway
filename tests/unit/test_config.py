@@ -36,3 +36,13 @@ def test_gateway_ports_come_from_the_optional_gateway_section(tmp_path: Path):
 def test_the_cron_catalogue_lives_in_the_state_dir(tmp_path: Path):
     settings = Settings(agents=(), master_key=b"m", state_dir=tmp_path)
     assert settings.chronos_store == tmp_path / "chronos.json"
+
+
+def test_dashboard_port_is_optional_per_agent(tmp_path: Path):
+    agents_file = tmp_path / "agents.yaml"
+    agents_file.write_text(
+        "agents:\n"
+        "  - {id: agent-a, bot_id: bot-a, owner: alice, api_port: 18641, dashboard_port: 19641}\n"
+        "  - {id: agent-b, bot_id: bot-b, owner: bob, api_port: 18642}\n")
+    a, b = load_settings(agents_file, tmp_path / "state").agents
+    assert (a.dashboard_port, b.dashboard_port) == (19641, None)

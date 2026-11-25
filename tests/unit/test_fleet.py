@@ -43,3 +43,13 @@ def test_down_removes_the_homes_and_the_cron_catalogue_that_lists_their_jobs(tmp
     fleet.down(settings)
     assert not settings.chronos_store.exists() and not (tmp_path / "agents").exists()
     fleet.down(settings)  # nothing left to delete is not an error
+
+
+def test_dashboard_is_enabled_on_loopback_only_when_a_port_is_declared(tmp_path):
+    with_ui = AgentConfig("agent-a", "bot-a", "alice", 18641, dashboard_port=19641)
+    without_ui = AgentConfig("agent-b", "bot-b", "bob", 18642)
+    settings = Settings(agents=(with_ui, without_ui), master_key=b"m" * 32, state_dir=tmp_path)
+    env = agent_env(settings, with_ui)
+    assert (env["HERMES_DASHBOARD"], env["HERMES_DASHBOARD_HOST"], env["HERMES_DASHBOARD_PORT"]) == (
+        "1", "127.0.0.1", "19641")
+    assert not any(key.startswith("HERMES_DASHBOARD") for key in agent_env(settings, without_ui))

@@ -1,7 +1,7 @@
 agents:
-  - {id: agent-a, bot_id: bot-a, owner: alice, api_port: 18641}
-  - {id: agent-b, bot_id: bot-b, owner: bob, api_port: 18642}
-  - {id: agent-c, bot_id: bot-c, owner: carol, api_port: 18643}
+  - {id: agent-a, bot_id: bot-a, owner: alice, api_port: 18641, dashboard_port: 19641}
+  - {id: agent-b, bot_id: bot-b, owner: bob, api_port: 18642, dashboard_port: 19642}
+  - {id: agent-c, bot_id: bot-c, owner: carol, api_port: 18643, dashboard_port: 19643}
 gateway:
   http_port: 18080
   https_port: 18443

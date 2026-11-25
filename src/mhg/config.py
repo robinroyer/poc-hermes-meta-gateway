@@ -22,6 +22,7 @@ class AgentConfig:
     bot_id: str
     owner: str
     api_port: int
+    dashboard_port: int | None = None  # Hermes web UI on 127.0.0.1, exposed from the admin
 
 
 @dataclass(frozen=True)

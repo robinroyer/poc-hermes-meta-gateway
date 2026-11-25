@@ -128,6 +128,18 @@ catalogue of the jobs Hermes provisioned through Chronos and adds their metadata
 - **Admin.** `GET /api/admin/state` has a top-level `crons` list: every agent's jobs, with
   `agent_id`, `owner` and `bot_id`. `/admin` shows it as one global table.
 
+### Hermes web UI from the admin
+
+Each agent may declare a `dashboard_port` in `agents.yaml` (19641–19643 here). `fleet.py up`
+then starts Hermes' own web UI (its dashboard) in the container on `127.0.0.1:<dashboard_port>`
+(`HERMES_DASHBOARD=1`, `HERMES_DASHBOARD_HOST=127.0.0.1`, `HERMES_DASHBOARD_PORT`). Hermes
+requires no sign-in on a loopback bind.
+
+`/admin` shows an **interface** button per agent. It calls `POST /api/admin/agents/{id}/ui`,
+which logs `admin.ui_open`, wakes the agent if it sleeps, waits until it is `running` (504
+otherwise) and returns the URL; the page then opens it in a new tab. While a dashboard tab is
+open, Hermes counts it as activity and does not go idle — close the tab to let the agent sleep.
+
 ### Events
 
 `/admin` shows the latest 100 events and filters them by category.
@@ -149,6 +161,7 @@ catalogue of the jobs Hermes provisioned through Chronos and adds their metadata
 | `state` | lifecycle transition, with its reason |
 | `wake` | the gateway is waking an agent; the detail is the cause (`cron <job_id>`, `cron add`, ...) |
 | `interrupt` | Hermes sent a relay `interrupt` frame for a session (logged only) |
+| `admin.ui_open` | the admin opened an agent's Hermes web UI (waking it first if needed) |
 | `error` | something failed (wake, fire, Hermes jobs API, metadata fetch) |
 
 ### `--mode stop`
@@ -203,6 +216,10 @@ and after the run. Scenarios, in order:
   UI/API require `Content-Type: application/json`, which a cross-site page cannot send
   without a CORS preflight), but nothing protects against a local process. Run it only on a
   trusted machine.
+- **Hermes web UIs have no sign-in.** They listen on `127.0.0.1` only, but since the
+  containers share the host loopback, an agent with tool access could reach another agent's
+  dashboard and control it. Accepted for this POC; Hermes' basic-auth provider
+  (`HERMES_DASHBOARD_BASIC_AUTH_USERNAME`/`_PASSWORD`) would close it.
 - **Hermes runs on the host network** (see below), so agents share the host's network
   namespace and need unique fixed ports.
 - **Wake shortly after a pause is slow.** An agent woken less than about 60 s after it was
