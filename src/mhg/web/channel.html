@@ -1,31 +1,38 @@
 <!doctype html>
-<html lang="fr"><head><meta charset="utf-8"><title>Canal stub</title>
-<style>
- body{font-family:system-ui,sans-serif;max-width:720px;margin:2rem auto}
- #chat{border:1px solid #ccc;height:420px;overflow-y:auto;padding:.5rem}
- .user{text-align:right}.agent{color:#0a5}.msg{margin:.3rem 0}
- #err,#cronErr{color:#c00;min-height:1.2em}
- #cronStatus{color:#555;min-height:1.2em}
- table{border-collapse:collapse;width:100%}td,th{border:1px solid #ccc;padding:.3rem .6rem;text-align:left}
- #cronForm{display:flex;gap:.5rem;flex-wrap:wrap;margin-top:.5rem}
-</style></head><body>
-<h1>Canal stub</h1>
-<p>Utilisateur <select id="user"><option>alice</option><option>bob</option><option>carol</option></select>
- → bot <select id="bot"><option>bot-a</option><option>bot-b</option><option>bot-c</option></select>
- · <a href="/admin">admin</a></p>
-<div id="chat"></div>
-<form id="f"><input id="text" size="60" autocomplete="off" placeholder="Message"> <button>Envoyer</button></form>
-<p id="err"></p>
-<h2>Crons de l'agent</h2>
-<table><thead><tr><th>nom</th><th>planning</th><th>prochain déclenchement</th>
-<th>dernier déclenchement</th><th></th></tr></thead><tbody id="crons"></tbody></table>
-<p id="cronErr"></p><p id="cronStatus"></p>
-<form id="cronForm">
- <input id="cronName" placeholder="Nom" required>
- <input id="cronSchedule" placeholder="every 3m" required>
- <input id="cronPrompt" size="30" placeholder="Prompt" required>
- <button>ajouter</button>
-</form>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Canal — meta gateway</title>
+<link rel="stylesheet" href="/static/style.css">
+</head><body>
+<header class="topbar">
+ <div class="brand">Meta gateway <span>· POC Hermes</span></div>
+ <nav class="nav"><a href="/channel" aria-current="page">Canal</a><a href="/admin">Admin</a></nav>
+</header>
+<main class="channel-layout">
+ <section class="card">
+  <div class="card-head">
+   <h2>Conversation</h2>
+   <div class="who">
+    <select id="user" aria-label="Utilisateur"><option>alice</option><option>bob</option><option>carol</option></select>
+    <span class="arrow">→</span>
+    <select id="bot" aria-label="Bot"><option>bot-a</option><option>bot-b</option><option>bot-c</option></select>
+   </div>
+  </div>
+  <div id="chat" class="chat" aria-live="polite"></div>
+  <form id="f" class="composer"><input id="text" autocomplete="off" placeholder="Écrire un message" aria-label="Message"> <button>Envoyer</button></form>
+  <p id="err" class="feedback"></p>
+ </section>
+ <section class="card">
+  <div class="card-head"><h2>Crons de l'agent</h2><span class="hint">liste sans réveil</span></div>
+  <ul id="crons" class="cron-list"></ul>
+  <p id="cronErr" class="feedback error"></p><p id="cronStatus" class="feedback"></p>
+  <form id="cronForm" class="cron-form">
+   <input id="cronName" placeholder="Nom" aria-label="Nom" required>
+   <input id="cronSchedule" placeholder="every 3m" aria-label="Planning" required>
+   <input id="cronPrompt" class="wide" placeholder="Prompt envoyé à l'agent" aria-label="Prompt" required>
+   <button class="wide">Ajouter le cron</button>
+  </form>
+ </section>
+</main>
 <script>
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
@@ -38,11 +45,16 @@ async function refresh() {
     const data = await resp.json();
     if (asked !== selection()) return;
     const {messages} = data;
-    $("chat").innerHTML = messages.map(m =>
-      `<div class="msg ${esc(m.sender)}">${esc(m.sender === "user" ? $("user").value : $("bot").value)} : ${esc(m.text)}</div>`).join("");
+    const chat = $("chat");
+    const atBottom = chat.scrollHeight - chat.scrollTop - chat.clientHeight < 40;
+    chat.innerHTML = messages.map(m =>
+      `<div class="msg ${esc(m.sender)}"><div class="from">${esc(m.sender === "user" ? $("user").value : $("bot").value)}</div>` +
+      `<div class="bubble">${esc(m.text)}</div></div>`).join("") ||
+      `<p class="hint">Aucun message pour l'instant.</p>`;
+    if (atBottom) chat.scrollTop = chat.scrollHeight;
   } catch (e) {
     if (asked !== selection()) return;
-    $("chat").innerHTML = "<div style='color:red'>Erreur de chargement</div>";
+    $("chat").innerHTML = "<p class='error'>Erreur de chargement</p>";
   }
 }
 $("f").onsubmit = async (e) => {
@@ -52,14 +64,16 @@ $("f").onsubmit = async (e) => {
     const resp = await fetch("/api/channel/messages", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
     const data = await resp.json();
     $("err").textContent = resp.ok ? `envoyé (agent ${data.agent_state})` : `refusé : ${data.error}`;
+    $("err").classList.toggle("error", !resp.ok);
   } catch (e) {
     $("err").textContent = "Erreur réseau";
+    $("err").classList.add("error");
   }
   $("text").value = "";
   refresh();
 };
 const cell = (v) => v == null ? "—" : esc(v);
-const when = (iso) => iso ? new Date(iso).toLocaleString() : "—";
+const when = (iso) => iso ? new Date(iso).toLocaleString([], {day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit"}) : "—";
 const lastFire = (c) => c.last_fire_at ? `${when(c.last_fire_at)} (${cell(c.last_status)})` : "—";
 // Error pages (415 text, aiohttp 500 HTML) are not JSON: show the HTTP status instead.
 async function bodyOf(resp) {
@@ -82,10 +96,11 @@ async function refreshCrons() {
       return;
     }
     $("cronErr").textContent = "";
-    $("crons").innerHTML = data.crons.map(c => `<tr><td>${cell(c.name)}</td><td>${cell(c.schedule)}</td>
-      <td>${when(c.fire_at)}</td><td>${lastFire(c)}</td>
-      <td><button data-job="${esc(c.job_id)}">supprimer</button></td></tr>`).join("") ||
-      `<tr><td colspan="5">aucun cron</td></tr>`;
+    $("crons").innerHTML = data.crons.map(c => `<li class="cron">
+      <div class="cron-main"><b>${cell(c.name)}</b> <span class="mono dim">${cell(c.schedule)}</span>
+      <div class="hint">prochain ${when(c.fire_at)} · dernier ${lastFire(c)}</div></div>
+      <button class="danger" data-job="${esc(c.job_id)}">supprimer</button></li>`).join("") ||
+      `<li class="empty">Aucun cron. Ajoutez-en un ci-dessous.</li>`;
   } catch (e) {
     if (asked === selection()) $("cronErr").textContent = "Erreur réseau";
   }

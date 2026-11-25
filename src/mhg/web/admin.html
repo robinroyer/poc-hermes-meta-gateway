@@ -1,25 +1,35 @@
 <!doctype html>
-<html lang="fr"><head><meta charset="utf-8"><title>Meta gateway — admin</title>
-<style>
- body{font-family:system-ui,sans-serif;margin:2rem}
- table{border-collapse:collapse}td,th{border:1px solid #ccc;padding:.3rem .6rem;text-align:left}
- .running{background:#d4f7d4}.starting{background:#fff3c4}.draining{background:#ffe0b3}
- .suspended{background:#dde8ff}.stopped{background:#eee}.error{background:#ffd0d0}
- #events{font-family:monospace;font-size:.85rem}
-</style></head><body>
-<h1>Agents <small><a href="/channel">canal</a></small></h1>
-<table><thead><tr><th>agent</th><th>bot</th><th>propriétaire</th><th>état</th><th>machine</th>
-<th>relay</th><th>en attente</th><th>dernière activité</th><th></th></tr></thead>
-<tbody id="agents"></tbody></table>
-<h2>Crons</h2>
-<table><thead><tr><th>agent</th><th>propriétaire</th><th>nom</th><th>planning</th>
-<th>prochain déclenchement</th><th>dernier déclenchement</th><th>job id</th></tr></thead>
-<tbody id="crons"></tbody></table>
-<h2>Événements <select id="category">
- <option value="">tous</option><option value="channel">channel</option><option value="idle">idle</option>
- <option value="relay">relay</option><option value="cron">cron</option>
- <option value="state,wake">état/réveil</option><option value="error">error</option></select></h2>
-<div id="events"></div>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Admin — meta gateway</title>
+<link rel="stylesheet" href="/static/style.css">
+</head><body>
+<header class="topbar">
+ <div class="brand">Meta gateway <span>· POC Hermes</span></div>
+ <nav class="nav"><a href="/channel">Canal</a><a href="/admin" aria-current="page">Admin</a></nav>
+</header>
+<main>
+ <section class="card">
+  <div class="card-head"><h2>Agents</h2><span class="hint">mis à jour chaque seconde</span></div>
+  <div class="table-wrap"><table><thead><tr><th>agent</th><th>bot</th><th>propriétaire</th><th>état</th><th>machine</th>
+  <th>relay</th><th>en attente</th><th>dernière activité</th><th></th></tr></thead>
+  <tbody id="agents"></tbody></table></div>
+ </section>
+ <section class="card">
+  <div class="card-head"><h2>Crons</h2><span class="hint">catalogue Chronos, tous agents</span></div>
+  <div class="table-wrap"><table><thead><tr><th>agent</th><th>propriétaire</th><th>nom</th><th>planning</th>
+  <th>prochain déclenchement</th><th>dernier déclenchement</th><th>job id</th></tr></thead>
+  <tbody id="crons"></tbody></table></div>
+ </section>
+ <section class="card">
+  <div class="card-head"><h2>Événements</h2>
+   <select id="category" aria-label="Catégorie">
+    <option value="">toutes les catégories</option><option value="channel">channel</option><option value="idle">idle</option>
+    <option value="relay">relay</option><option value="cron">cron</option>
+    <option value="state,wake">état / réveil</option><option value="error">error</option></select>
+  </div>
+  <div id="events" class="events"></div>
+ </section>
+</main>
 <script>
 const t = (s) => s ? new Date(s * 1000).toLocaleTimeString() : "—";
 const $ = (id) => document.getElementById(id);
@@ -28,10 +38,12 @@ let allEvents = [];
 const inCategory = (kind, category) => !category || category.split(",").some(c => kind === c || kind.startsWith(c + "."));
 const renderEvents = () => {
   $("events").innerHTML = allEvents.filter(e => inCategory(e.kind, $("category").value)).map(e =>
-    `<div>${t(e.at)} [${esc(e.agent_id)}] <b>${esc(e.kind)}</b> ${esc(e.detail)}</div>`).join("");
+    `<div class="event"><span class="dim">${t(e.at)}</span><span>${esc(e.agent_id)}</span>` +
+    `<span class="kind k-${esc(e.kind.split(".")[0])}${e.kind.endsWith(".rejected") ? " k-rejected" : ""}">${esc(e.kind)}</span><span class="detail">${esc(e.detail)}</span></div>`).join("") ||
+    `<p class="hint">Aucun événement dans cette catégorie.</p>`;
 };
 const cell = (v) => v == null ? "—" : esc(v);
-const when = (iso) => iso ? new Date(iso).toLocaleString() : "—";
+const when = (iso) => iso ? new Date(iso).toLocaleString([], {day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit"}) : "—";
 const lastFire = (c) => c.last_fire_at ? `${when(c.last_fire_at)} (${cell(c.last_status)})` : "—";
 $("category").addEventListener("change", renderEvents);
 $("agents").addEventListener("click", async (e) => {
@@ -43,14 +55,15 @@ $("agents").addEventListener("click", async (e) => {
 });
 async function refresh() {
   const {agents, crons, events} = await (await fetch("/api/admin/state")).json();
-  $("agents").innerHTML = agents.map(a => `<tr class="${esc(a.state)}">
-    <td>${esc(a.id)}</td><td>${esc(a.bot_id)}</td><td>${esc(a.owner)}</td><td><b>${esc(a.state)}</b></td><td>${esc(a.machine)}</td>
-    <td>${a.connected ? "connecté" : "—"}</td><td>${a.buffered}</td>
-    <td>${t(a.last_activity)}</td><td><button data-id="${esc(a.id)}">réveiller</button></td></tr>`).join("");
-  $("crons").innerHTML = crons.map(c => `<tr><td>${esc(c.agent_id)}</td><td>${esc(c.owner)}</td>
-    <td>${cell(c.name)}</td><td>${cell(c.schedule)}</td><td>${when(c.fire_at)}</td>
-    <td>${lastFire(c)}</td><td>${esc(c.job_id)}</td></tr>`).join("") ||
-    `<tr><td colspan="7">aucun cron armé</td></tr>`;
+  $("agents").innerHTML = agents.map(a => `<tr>
+    <td><b>${esc(a.id)}</b></td><td class="mono">${esc(a.bot_id)}</td><td>${esc(a.owner)}</td>
+    <td><span class="pill s-${esc(a.state)}">${esc(a.state)}</span></td><td class="mono dim">${esc(a.machine)}</td>
+    <td>${a.connected ? "connecté" : "<span class='dim'>—</span>"}</td><td>${a.buffered}</td>
+    <td class="dim">${t(a.last_activity)}</td><td><button class="ghost" data-id="${esc(a.id)}">réveiller</button></td></tr>`).join("");
+  $("crons").innerHTML = crons.map(c => `<tr><td><b>${esc(c.agent_id)}</b></td><td>${esc(c.owner)}</td>
+    <td>${cell(c.name)}</td><td class="mono">${cell(c.schedule)}</td><td class="dim">${when(c.fire_at)}</td>
+    <td class="dim">${lastFire(c)}</td><td class="mono dim">${esc(c.job_id)}</td></tr>`).join("") ||
+    `<tr><td class="empty" colspan="7">Aucun cron armé.</td></tr>`;
   allEvents = events;
   renderEvents();
 }

@@ -28,6 +28,8 @@ from mhg.transcripts import Transcripts
 
 logger = logging.getLogger(__name__)
 
+WEB_DIR = Path(__file__).parent / "web"
+
 # Hermes holds its relay re-dial for up to 60s after asking to sleep, but only starts that
 # timer after a 1s dormant back-off. Freezing it before then runs the whole 60s after every
 # resume; waiting a little longer lets the hold expire while the container is paused.
@@ -83,6 +85,7 @@ def build_http_app(settings: Settings, services: Services) -> web.Application:
     services.channel_crons.add_routes(app)
     add_admin_routes(app, services.registry, services.lifecycle, services.relay,
                      services.driver, services.chronos.all_jobs)
+    app.router.add_static("/static", WEB_DIR)
     return app
 
 

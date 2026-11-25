@@ -154,3 +154,14 @@ async def test_channel_cron_routes_are_served_by_the_http_app(aiohttp_client, tm
     client = await aiohttp_client(build_http_app(s, services))
     response = await client.get("/api/channel/crons?bot_id=bot-a&user_id=alice")
     assert (response.status, await response.json()) == (200, {"crons": []})
+
+
+async def test_pages_share_the_stylesheet_served_by_the_http_app(aiohttp_client, tmp_path):
+    s = settings(tmp_path)
+    services = build_services(s, FakeDriver({}), no_post)
+    http = await aiohttp_client(build_http_app(s, services))
+    css = await http.get("/static/style.css")
+    assert css.status == 200 and css.content_type == "text/css"
+    assert ".pill" in await css.text()
+    for page in ("/channel", "/admin"):
+        assert '<link rel="stylesheet" href="/static/style.css">' in await (await http.get(page)).text()
