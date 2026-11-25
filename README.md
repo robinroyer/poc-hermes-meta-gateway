@@ -1,27 +1,56 @@
 # Meta Hermes Gateway (POC)
 
-One Python process placed in front of several **real Hermes agents**
-(`nousresearch/hermes-agent:v0.23.4`) that owns their whole lifecycle: it fronts their
-messaging channel, wakes the right agent (and only that one) when a message or a cron fire
-is due, and suspends an agent when Hermes itself declares it is idle.
+**The question this POC answers:** can one gateway sit in front of many
+[Hermes](https://github.com/NousResearch/hermes-agent) agents, own their messaging channels
+and their cron schedules, and let every agent's machine **sleep when it is idle** — while
+still waking the **right agent, and only that one**, the moment a message arrives or a cron
+job is due?
 
-## What it proves
+Running one always-on machine per agent is wasteful: most agents are idle most of the time.
+Scaling them to zero only works if something that never sleeps holds what the agents would
+otherwise hold themselves — the channel connections and the cron timers. This POC builds that
+"meta gateway" in Python and tests it against **real Hermes containers**
+(`nousresearch/hermes-agent:v0.23.4`), using the contracts Hermes already ships:
 
-Against three real Hermes containers (`agent-a`/alice, `agent-b`/bob, `agent-c`/carol):
+- the **relay connector contract**: Hermes dials out to the gateway over a WebSocket; the
+  gateway delivers inbound messages, buffers them while the agent sleeps and replays them,
+  exactly once, when it reconnects; Hermes announces it is going idle with `going_idle`;
+- the **Chronos managed-cron contract**: Hermes registers each cron job's next run with the
+  gateway, which keeps the timer and calls Hermes back (signed JWT) when the job is due;
+- Hermes' **scale-to-zero watcher**: Hermes itself decides it is idle and asks the gateway to
+  suspend its machine.
 
-1. **Channels.** A stub channel (one bot per agent) routes each message to its agent and
-   refuses anyone but the bot's owner. A refused message wakes nothing.
-2. **Wake on message.** A message to a sleeping agent is buffered, the agent's container is
-   resumed, and the message is delivered exactly once after the relay reconnects.
-3. **Going idle.** Hermes' scale-to-zero watcher drains through the relay `going_idle`
-   handshake and asks the gateway to suspend it (`POST /sleep`). The gateway pauses the
-   container.
-4. **Cron.** Hermes registers its cron jobs with the gateway through the Chronos contract.
-   At fire time the gateway wakes the owning agent only, fires the job, and the result lands
-   in the owner's chat.
-5. **Cron management.** A bot's owner lists, adds and deletes the agent's crons from the
-   channel. Listing never wakes the agent; adding and deleting go through Hermes' own jobs
-   API. The admin shows every agent's crons.
+Machines are Docker containers here (`docker pause`/`unpause`), behind a small
+`MachineDriver` interface so another infrastructure (VMs, Fly, Proxmox…) can be plugged in.
+
+## What is tested
+
+With three real Hermes agents (`agent-a`/alice, `agent-b`/bob, `agent-c`/carol), each behind
+its own bot on a stub messaging channel:
+
+1. **Idle → suspend.** When an agent has nothing to do, Hermes drains through the relay
+   (`going_idle`) and asks to sleep; the gateway pauses its container. A machine is never
+   suspended less than 10 minutes after it was powered on (configurable).
+2. **Wake on message.** A message to a sleeping agent is buffered, the gateway resumes that
+   agent's container, and the message is delivered exactly once after the relay reconnects.
+   The other agents stay asleep.
+3. **Wake for cron.** Hermes registers its cron jobs with the gateway. When a job is due, the
+   gateway wakes the owning agent only, fires the job, and the result lands in the owner's
+   chat — even though the agent was asleep when the time came.
+4. **Ownership.** Only a bot's owner may talk to it or manage its crons; a refused attempt is
+   logged and wakes nothing.
+5. **Visibility without waking.** The gateway keeps a persisted catalogue of every agent's
+   crons (name, schedule, next run), so the channel and the admin show them without waking
+   anyone. Crons can be added or deleted from the channel, or created in Hermes' own web UI.
+
+All of this is covered by unit tests and by an end-to-end suite that drives the three real
+containers (`uv run pytest -m e2e -s`). A local LLM (Qwen2.5 0.5B on llama.cpp, CPU only)
+gives the agents real — if short — answers; the end-to-end suite uses a deterministic fake LLM
+instead so it can assert exactly which agent replied.
+
+What it does **not** cover: real messaging platforms (the channel is a stub), persistence of
+anything but the cron catalogue, multi-instance gateways, and production-grade security (see
+[POC limits](#poc-limits)).
 
 ## Architecture
 
