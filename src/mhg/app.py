@@ -6,7 +6,7 @@ import argparse
 import asyncio
 import logging
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import aiohttp
@@ -59,7 +59,8 @@ def build_services(
     session_getter: Callable[[], aiohttp.ClientSession] | None = None,
 ) -> Services:
     registry = Registry(settings.agents)
-    lifecycle = Lifecycle(registry, driver, suspend_settle_s=HERMES_REDIAL_SETTLE_S)
+    lifecycle = Lifecycle(registry, driver, suspend_settle_s=HERMES_REDIAL_SETTLE_S,
+                          min_uptime_s=settings.min_uptime_minutes * 60)
     transcripts = Transcripts()
     relay_secrets = {a.id: settings.secret(a.id, RELAY) for a in settings.agents}
     relay = RelayHub(registry, lifecycle, transcripts, secret_for=relay_secrets.get)
@@ -133,9 +134,14 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--state-dir", type=Path, default=Path(".mhg"))
     parser.add_argument("--mode", choices=["pause", "stop"], default="pause")
     parser.add_argument("--host", default=DEFAULT_HOST)
+    parser.add_argument("--min-uptime-minutes", type=float,
+                        help="never suspend a machine sooner after it was powered on "
+                             "(default: gateway.min_uptime_minutes in agents.yaml, else 10)")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     settings = load_settings(args.agents, args.state_dir)
+    if args.min_uptime_minutes is not None:
+        settings = replace(settings, min_uptime_minutes=args.min_uptime_minutes)
     asyncio.run(serve(settings, DockerDriver(mode=args.mode), host=args.host))
 
 

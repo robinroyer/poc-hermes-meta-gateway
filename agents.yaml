@@ -5,3 +5,4 @@ agents:
 gateway:
   http_port: 18080
   https_port: 18443
+  min_uptime_minutes: 10   # a powered-on machine is never suspended sooner

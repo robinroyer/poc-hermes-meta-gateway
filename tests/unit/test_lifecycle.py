@@ -263,3 +263,66 @@ async def test_wake_url_call_is_logged(aiohttp_client, agent_configs):
     client = await aiohttp_client(app)
     await client.get("/wake/agent-a?token=tok-agent-a")
     assert [e.detail for e in registry.events if e.kind == "idle.wake_url"] == ["wake URL called"]
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def make_with_min_uptime(agent_configs, statuses, min_uptime_s):
+    registry = Registry(agent_configs)
+    driver = FakeDriver(statuses)
+    clock = Clock()
+    lifecycle = Lifecycle(registry, driver, wake_timeout_s=1.0, min_uptime_s=min_uptime_s, clock=clock)
+    return registry, driver, lifecycle, clock
+
+
+async def test_a_woken_machine_is_not_suspended_before_its_minimum_uptime(agent_configs):
+    registry, driver, lifecycle, clock = make_with_min_uptime(
+        agent_configs, {"agent-a": MachineStatus.SUSPENDED}, min_uptime_s=600)
+    await lifecycle.sync_from_machines()
+    agent = registry.get("agent-a")
+    task = lifecycle.ensure_awake(agent, "message")
+    await asyncio.sleep(0)
+    registry.set_state(agent, State.RUNNING, "handshake")
+    await task
+
+    clock.now += 599
+    agent.state = State.DRAINING
+    assert not await lifecycle.sleep(agent)
+    assert registry.events[-1].kind == "idle.sleep"
+    assert registry.events[-1].detail == "refused (minimum uptime: 1s left)"
+    assert ("suspend", "agent-a") not in driver.calls
+
+    clock.now += 1
+    assert await lifecycle.sleep(agent)
+    assert agent.state == State.SUSPENDED
+
+
+async def test_a_machine_found_running_at_boot_counts_its_uptime_from_then(agent_configs):
+    registry, _, lifecycle, clock = make_with_min_uptime(
+        agent_configs, {"agent-a": MachineStatus.RUNNING}, min_uptime_s=600)
+    await lifecycle.sync_from_machines()
+    agent = registry.get("agent-a")
+    agent.state = State.DRAINING
+    clock.now += 120
+    assert not await lifecycle.sleep(agent)
+    assert registry.events[-1].detail == "refused (minimum uptime: 8m left)"
+
+
+async def test_minimum_uptime_does_not_restart_after_a_refused_sleep(agent_configs):
+    """Hermes re-dials after a refusal: that reconnect must not reset the uptime clock."""
+    registry, _, lifecycle, clock = make_with_min_uptime(
+        agent_configs, {"agent-a": MachineStatus.RUNNING}, min_uptime_s=60)
+    await lifecycle.sync_from_machines()
+    agent = registry.get("agent-a")
+    agent.state = State.DRAINING
+    assert not await lifecycle.sleep(agent)
+    registry.set_state(agent, State.RUNNING, "re-dial")
+    clock.now += 60
+    agent.state = State.DRAINING
+    assert await lifecycle.sleep(agent)

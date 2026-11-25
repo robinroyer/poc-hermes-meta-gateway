@@ -19,7 +19,7 @@ from tests.unit.fake_hermes import FakeHermes
 
 def settings(tmp_path: Path) -> Settings:
     agents = (AgentConfig("agent-a", "bot-a", "alice", 18641), AgentConfig("agent-b", "bot-b", "bob", 18642))
-    return Settings(agents=agents, master_key=b"m" * 32, state_dir=tmp_path)
+    return Settings(agents=agents, master_key=b"m" * 32, state_dir=tmp_path, min_uptime_minutes=0)
 
 
 async def no_post(url, bearer, body):
@@ -81,6 +81,19 @@ def test_gateway_binds_loopback_by_default(monkeypatch):
     monkeypatch.setattr("mhg.app.DockerDriver", lambda mode: None)
     main([])
     assert bound["host"] == "127.0.0.1"
+
+
+def test_minimum_uptime_can_be_overridden_on_the_command_line(monkeypatch, tmp_path):
+    served = {}
+
+    async def fake_serve(settings, driver, host):
+        served["settings"] = settings
+
+    monkeypatch.setattr("mhg.app.serve", fake_serve)
+    monkeypatch.setattr("mhg.app.load_settings", lambda *_: settings(tmp_path))
+    monkeypatch.setattr("mhg.app.DockerDriver", lambda mode: None)
+    main(["--min-uptime-minutes", "2"])
+    assert served["settings"].min_uptime_minutes == 2
 
 
 def test_services_have_no_jobs_client_without_a_session_getter(tmp_path):

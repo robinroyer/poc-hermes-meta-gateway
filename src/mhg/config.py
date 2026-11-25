@@ -33,6 +33,7 @@ class Settings:
     public_host: str = "host.docker.internal"
     http_port: int = 8080
     https_port: int = 8443
+    min_uptime_minutes: float = 10.0  # a powered-on machine is never suspended sooner
 
     def secret(self, agent_id: str, purpose: str) -> str:
         return derive_secret(self.master_key, agent_id, purpose)
@@ -60,6 +61,7 @@ def load_settings(agents_file: Path, state_dir: Path) -> Settings:
         state_dir=state_dir,
         http_port=gateway.get("http_port", Settings.http_port),
         https_port=gateway.get("https_port", Settings.https_port),
+        min_uptime_minutes=gateway.get("min_uptime_minutes", Settings.min_uptime_minutes),
     )
 
 

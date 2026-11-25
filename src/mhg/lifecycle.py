@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import math
+import time
 from collections.abc import Callable
 
 from aiohttp import web
@@ -13,6 +15,14 @@ from mhg.machines.base import MachineDriver, MachineError, MachineStatus
 from mhg.registry import ASLEEP, AgentRuntime, Registry, State
 
 _STATE_AT_BOOT = {MachineStatus.RUNNING: State.STARTING, MachineStatus.SUSPENDED: State.SUSPENDED}
+
+
+def _duration(seconds: float) -> str:
+    whole = math.ceil(seconds)
+    minutes, secs = divmod(whole, 60)
+    if not minutes:
+        return f"{secs}s"
+    return f"{minutes}m {secs}s" if secs else f"{minutes}m"
 
 
 class SuspendError(Exception):
@@ -26,12 +36,17 @@ class Lifecycle:
         driver: MachineDriver,
         wake_timeout_s: float = 120.0,
         suspend_settle_s: float = 0.0,
+        min_uptime_s: float = 0.0,
+        clock: Callable[[], float] = time.monotonic,
     ):
         self._registry = registry
         self._driver = driver
         self._wake_timeout_s = wake_timeout_s
         self._suspend_settle_s = suspend_settle_s
+        self._min_uptime_s = min_uptime_s
+        self._clock = clock
         self._waking: dict[str, asyncio.Task] = {}
+        self._up_since: dict[str, float] = {}  # when each machine was last powered on
 
     @property
     def wake_timeout_s(self) -> float:
@@ -42,6 +57,8 @@ class Lifecycle:
             status = await self._driver.status(agent.id)
             state = _STATE_AT_BOOT.get(status, State.STOPPED)
             self._registry.set_state(agent, state, f"machine {status}")
+            if status == MachineStatus.RUNNING:
+                self._up_since[agent.id] = self._clock()  # real start unknown: count from now
 
     def ensure_awake(self, agent: AgentRuntime, reason: str) -> asyncio.Task | None:
         if agent.state == State.RUNNING:
@@ -78,15 +95,23 @@ class Lifecycle:
             self.ensure_awake(agent, "work arrived during suspend")
         return True
 
-    @staticmethod
-    def _sleep_refusal(agent: AgentRuntime) -> str | None:
+    def _sleep_refusal(self, agent: AgentRuntime) -> str | None:
         if agent.state != State.DRAINING:
             return "not draining"
         if agent.buffer:
             return "pending inbound"
         if agent.wake_requested:
             return "wake requested"
+        left = self._uptime_left_s(agent.id)
+        if left > 0:
+            return f"minimum uptime: {_duration(left)} left"
         return None
+
+    def _uptime_left_s(self, agent_id: str) -> float:
+        up_since = self._up_since.get(agent_id)
+        if up_since is None:
+            return 0.0
+        return self._min_uptime_s - (self._clock() - up_since)
 
     async def _wake(self, agent: AgentRuntime, reason: str) -> None:
         self._registry.log(agent.id, "wake", reason)
@@ -108,6 +133,9 @@ class Lifecycle:
             await self._driver.resume(agent_id)
         elif status != MachineStatus.RUNNING:
             await self._driver.start(agent_id)
+        else:
+            return
+        self._up_since[agent_id] = self._clock()
 
     def add_routes(self, app: web.Application, token_for: Callable[[str], str]) -> None:
         async def authorized_agent(request: web.Request) -> AgentRuntime:

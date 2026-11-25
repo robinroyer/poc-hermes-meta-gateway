@@ -124,7 +124,7 @@ def stop_gateway(gateway: subprocess.Popen) -> None:
 def start_gateway(log) -> subprocess.Popen:
     if gateway_answers():
         pytest.fail(f"something already answers on {api_base()}; stop it first")
-    gateway = subprocess.Popen([sys.executable, "-m", "mhg.app"], cwd=ROOT,
+    gateway = subprocess.Popen([sys.executable, "-m", "mhg.app", "--min-uptime-minutes", "0"], cwd=ROOT,
                                stdout=log, stderr=subprocess.STDOUT)
     deadline = time.time() + 30
     while not gateway_answers():

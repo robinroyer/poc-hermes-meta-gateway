@@ -112,8 +112,13 @@ uv run python scripts/fleet.py up             # terminal 2: LLM + 3 Hermes conta
   `channel.rejected`); open
   `http://localhost:18080/admin` to watch states, buffers, all crons and categorised events
   (`channel.*`, `idle.*`, `relay.*`, `cron.*`, `state`, `wake`, `error`).
+- **Minimum uptime.** Once the gateway powers a machine on (start or resume), it refuses to
+  suspend it for `gateway.min_uptime_minutes` (10 by default, in `agents.yaml`; override with
+  `uv run mhg --min-uptime-minutes N`). Hermes still decides when it is idle: a refused sleep is
+  logged as `idle.sleep refused (minimum uptime: … left)`, Hermes stays up and asks again about a
+  minute later. A re-dial after a refusal does not restart the clock.
 - With the default `--idle-minutes 0.5`, an idle agent is suspended about a minute after its
-  last activity.
+  last activity, once its minimum uptime has elapsed.
 - Create a demo cron on one agent (wakes it, then runs `hermes cron create` inside it):
   ```sh
   uv run python scripts/cron_demo.py agent-c            # default --schedule "every 3m"

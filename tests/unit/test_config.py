@@ -46,3 +46,13 @@ def test_dashboard_port_is_optional_per_agent(tmp_path: Path):
         "  - {id: agent-b, bot_id: bot-b, owner: bob, api_port: 18642}\n")
     a, b = load_settings(agents_file, tmp_path / "state").agents
     assert (a.dashboard_port, b.dashboard_port) == (19641, None)
+
+
+def test_minimum_uptime_defaults_to_ten_minutes_and_is_configurable(tmp_path: Path):
+    agents = "agents:\n  - {id: agent-a, bot_id: bot-a, owner: alice, api_port: 18641}\n"
+    default_file = tmp_path / "default.yaml"
+    default_file.write_text(agents)
+    custom_file = tmp_path / "custom.yaml"
+    custom_file.write_text(agents + "gateway:\n  min_uptime_minutes: 2.5\n")
+    assert load_settings(default_file, tmp_path / "state").min_uptime_minutes == 10
+    assert load_settings(custom_file, tmp_path / "state").min_uptime_minutes == 2.5
