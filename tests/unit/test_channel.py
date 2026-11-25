@@ -114,3 +114,13 @@ async def test_agent_status_tells_which_agent_is_behind_a_bot_without_waking_it(
     assert not any(e.kind == "channel.rejected" for e in registry.events)
     assert (await client.get("/api/channel/agent?bot_id=bot-z")).status == 404
     assert (await client.get("/api/channel/agent")).status == 400
+
+
+async def test_bot_directory_lists_each_bot_with_its_owner(env):
+    _, _, client = env
+    resp = await client.get("/api/channel/bots")
+    assert resp.status == 200
+    assert await resp.json() == {"bots": [
+        {"bot_id": "bot-a", "owner": "alice", "agent_id": "agent-a"},
+        {"bot_id": "bot-b", "owner": "bob", "agent_id": "agent-b"},
+    ]}

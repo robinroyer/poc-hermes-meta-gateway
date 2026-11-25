@@ -13,9 +13,9 @@
   <div class="card-head">
    <h2>Conversation</h2>
    <div class="who">
-    <select id="user" aria-label="Utilisateur"><option>alice</option><option>bob</option><option>carol</option></select>
+    <select id="user" aria-label="Utilisateur"></select>
     <span class="arrow">→</span>
-    <select id="bot" aria-label="Bot"><option>bot-a</option><option>bot-b</option><option>bot-c</option></select>
+    <select id="bot" aria-label="Bot"></select>
    </div>
   </div>
   <div id="chat" class="chat" aria-live="polite"></div>
@@ -159,8 +159,26 @@ $("crons").addEventListener("click", (e) => {
   changeCrons(() => fetch(`/api/channel/crons/${encodeURIComponent(job)}?${cronQuery()}`,
                           {method: "DELETE", headers: {"Content-Type": "application/json"}}), () => {});
 });
-["user", "bot"].forEach(id => $(id).onchange = () => { cronsRefusedFor = null; refresh(); refreshCrons(); refreshAgentStatus(); });
-setInterval(refresh, 1000); refresh();
-setInterval(refreshAgentStatus, 1000); refreshAgentStatus();
-setInterval(refreshCrons, 3000); refreshCrons();
+// Users and bots come from agents.yaml; the bot list only offers the selected user's own bots.
+let directory = [];
+const option = (value) => `<option value="${esc(value)}">${esc(value)}</option>`;
+function fillBots() {
+  $("bot").innerHTML = directory.filter(b => b.owner === $("user").value).map(b => option(b.bot_id)).join("");
+}
+function selectionChanged() {
+  cronsRefusedFor = null;
+  refresh(); refreshCrons(); refreshAgentStatus();
+}
+$("user").onchange = () => { fillBots(); selectionChanged(); };
+$("bot").onchange = selectionChanged;
+async function start() {
+  directory = (await (await fetch("/api/channel/bots")).json()).bots;
+  $("user").innerHTML = [...new Set(directory.map(b => b.owner))].map(option).join("");
+  fillBots();
+  selectionChanged();
+  setInterval(refresh, 1000);
+  setInterval(refreshAgentStatus, 1000);
+  setInterval(refreshCrons, 3000);
+}
+start();
 </script></body></html>

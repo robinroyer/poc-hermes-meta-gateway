@@ -53,6 +53,7 @@ class ChannelService:
         app.router.add_post("/api/channel/messages", self._post)
         app.router.add_get("/api/channel/transcript", self._transcript)
         app.router.add_get("/api/channel/agent", self._agent_status)
+        app.router.add_get("/api/channel/bots", self._bots)
         app.router.add_get("/channel", self._channel)
 
     async def _channel(self, _: web.Request) -> web.Response:
@@ -64,6 +65,11 @@ class ChannelService:
         message = self._transcripts.append(bot_id, user_id, "user", text)
         await self._relay.deliver(agent, message_event(message.id, user_id, text))
         return web.json_response({"message_id": message.id, "agent_state": str(agent.state)}, status=202)
+
+    async def _bots(self, _: web.Request) -> web.Response:
+        bots = [{"bot_id": a.config.bot_id, "owner": a.config.owner, "agent_id": a.id}
+                for a in self._registry.all()]
+        return web.json_response({"bots": bots})
 
     async def _agent_status(self, request: web.Request) -> web.Response:
         """Which agent answers this bot and whether it is awake — read-only, never wakes it."""

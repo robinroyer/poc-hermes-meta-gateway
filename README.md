@@ -105,8 +105,11 @@ uv run mhg                                    # terminal 1: the meta gateway
 uv run python scripts/fleet.py up             # terminal 2: LLM + 3 Hermes containers
 ```
 
-- Open `http://localhost:18080/channel` to chat as alice, bob or carol with any bot (the UI
-  shows refusals inline; its owner can also list, add and delete the agent's crons there) and
+- Open `http://localhost:18080/channel` to chat as alice, bob or carol. The bot list only
+  offers the selected user's own bots, and the top bar shows that bot's agent and whether it is
+  awake, waking up or asleep. The owner can also list, add and delete the agent's crons there.
+  The owner-only check still guards the API (a non-owner call gets a 403, logged as
+  `channel.rejected`); open
   `http://localhost:18080/admin` to watch states, buffers, all crons and categorised events
   (`channel.*`, `idle.*`, `relay.*`, `cron.*`, `state`, `wake`, `error`).
 - With the default `--idle-minutes 0.5`, an idle agent is suspended about a minute after its
