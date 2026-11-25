@@ -37,6 +37,8 @@ body {
 }
 .brand { font-weight: 650; letter-spacing: -.01em; }
 .brand span { color: var(--muted); font-weight: 400; }
+.agent-status { display: flex; align-items: center; gap: .6rem; font-size: .88rem; color: var(--muted); }
+.agent-status b { color: var(--ink); font-weight: 600; }
 .nav { display: flex; gap: .25rem; margin-left: auto; }
 .nav a {
   padding: .35rem .8rem;
@@ -215,7 +217,8 @@ button:disabled { opacity: .5; cursor: default; }
 
 @media (max-width: 860px) {
   main { padding: 1.25rem 1rem 2rem; }
-  .topbar { padding: .8rem 1rem; }
+  .topbar { padding: .8rem 1rem; flex-wrap: wrap; gap: .6rem 1rem; }
+  .agent-status { order: 3; width: 100%; flex-wrap: wrap; }
   .channel-layout { grid-template-columns: 1fr; }
   .event { grid-template-columns: auto auto 1fr; column-gap: .6rem; padding: .35rem 0; border-bottom: 1px solid var(--line); }
   .event .detail { grid-column: 1 / -1; }

@@ -5,6 +5,7 @@
 </head><body>
 <header class="topbar">
  <div class="brand">Meta gateway <span>· POC Hermes</span></div>
+ <div id="agentStatus" class="agent-status" aria-live="polite"></div>
  <nav class="nav"><a href="/channel" aria-current="page">Canal</a><a href="/admin">Admin</a></nav>
 </header>
 <main class="channel-layout">
@@ -37,6 +38,28 @@
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 const selection = () => `${$("bot").value}|${$("user").value}`;
+// What the user can expect from the agent behind the selected bot, in plain words.
+const STATE_HINTS = {
+  running: "éveillé",
+  starting: "réveil en cours…",
+  draining: "s'endort…",
+  suspended: "endormi · se réveillera au prochain message",
+  stopped: "éteint · démarrera au prochain message",
+  error: "erreur · un nouveau message retentera le réveil",
+};
+async function refreshAgentStatus() {
+  const bot = $("bot").value;
+  try {
+    const resp = await fetch(`/api/channel/agent?${new URLSearchParams({bot_id: bot})}`);
+    const a = await resp.json();
+    if (bot !== $("bot").value) return;
+    const waiting = a.buffered ? ` · ${a.buffered} message${a.buffered > 1 ? "s" : ""} en attente` : "";
+    $("agentStatus").innerHTML = `<b>${esc(a.agent_id)}</b><span class="pill s-${esc(a.state)}">${esc(a.state)}</span>` +
+      `<span>${esc(STATE_HINTS[a.state] || "")}${esc(waiting)}</span>`;
+  } catch (e) {
+    if (bot === $("bot").value) $("agentStatus").textContent = "état de l'agent indisponible";
+  }
+}
 async function refresh() {
   const asked = selection();
   const q = new URLSearchParams({bot_id: $("bot").value, user_id: $("user").value});
@@ -136,7 +159,8 @@ $("crons").addEventListener("click", (e) => {
   changeCrons(() => fetch(`/api/channel/crons/${encodeURIComponent(job)}?${cronQuery()}`,
                           {method: "DELETE", headers: {"Content-Type": "application/json"}}), () => {});
 });
-["user", "bot"].forEach(id => $(id).onchange = () => { cronsRefusedFor = null; refresh(); refreshCrons(); });
+["user", "bot"].forEach(id => $(id).onchange = () => { cronsRefusedFor = null; refresh(); refreshCrons(); refreshAgentStatus(); });
 setInterval(refresh, 1000); refresh();
+setInterval(refreshAgentStatus, 1000); refreshAgentStatus();
 setInterval(refreshCrons, 3000); refreshCrons();
 </script></body></html>

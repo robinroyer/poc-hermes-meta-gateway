@@ -96,3 +96,21 @@ async def test_post_without_json_content_type_is_refused(env):
         assert resp.status == 415
     assert (await client.post("/api/channel/messages", data=body)).status == 415
     assert registry.get("agent-a").buffer == [] and driver.calls == []
+
+
+async def test_agent_status_tells_which_agent_is_behind_a_bot_without_waking_it(env):
+    registry, driver, client = env
+    resp = await client.get("/api/channel/agent?bot_id=bot-a")
+    assert resp.status == 200
+    assert await resp.json() == {"agent_id": "agent-a", "owner": "alice", "state": "suspended",
+                                 "buffered": 0}
+    await client.post("/api/channel/messages", headers={"Content-Type": "application/json"},
+                      json={"bot_id": "bot-a", "user_id": "alice", "text": "salut"})
+    status = await (await client.get("/api/channel/agent?bot_id=bot-a")).json()
+    assert status["buffered"] == 1 and status["state"] == "starting"
+    calls_before = list(driver.calls)
+    await client.get("/api/channel/agent?bot_id=bot-b")
+    assert driver.calls == calls_before  # reading the status never wakes anyone
+    assert not any(e.kind == "channel.rejected" for e in registry.events)
+    assert (await client.get("/api/channel/agent?bot_id=bot-z")).status == 404
+    assert (await client.get("/api/channel/agent")).status == 400

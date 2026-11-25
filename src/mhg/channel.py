@@ -52,6 +52,7 @@ class ChannelService:
     def add_routes(self, app: web.Application) -> None:
         app.router.add_post("/api/channel/messages", self._post)
         app.router.add_get("/api/channel/transcript", self._transcript)
+        app.router.add_get("/api/channel/agent", self._agent_status)
         app.router.add_get("/channel", self._channel)
 
     async def _channel(self, _: web.Request) -> web.Response:
@@ -63,6 +64,16 @@ class ChannelService:
         message = self._transcripts.append(bot_id, user_id, "user", text)
         await self._relay.deliver(agent, message_event(message.id, user_id, text))
         return web.json_response({"message_id": message.id, "agent_state": str(agent.state)}, status=202)
+
+    async def _agent_status(self, request: web.Request) -> web.Response:
+        """Which agent answers this bot and whether it is awake — read-only, never wakes it."""
+        if "bot_id" not in request.query:
+            return web.json_response({"error": "missing bot_id"}, status=400)
+        agent = self._registry.by_bot(request.query["bot_id"])
+        if agent is None:
+            raise json_error(web.HTTPNotFound, f"unknown bot {request.query['bot_id']}")
+        return web.json_response({"agent_id": agent.id, "owner": agent.config.owner,
+                                  "state": str(agent.state), "buffered": len(agent.buffer)})
 
     async def _transcript(self, request: web.Request) -> web.Response:
         if "bot_id" not in request.query or "user_id" not in request.query:
