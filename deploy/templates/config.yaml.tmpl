@@ -1,7 +1,7 @@
 model:
   provider: custom
   base_url: ${llm_url}
-  default: ${agent_id}
+  default: ${model}
   api_key: fake
   context_length: 128000
 nous:
@@ -16,3 +16,14 @@ cron:
     callback_url: http://127.0.0.1:${api_port}
     expected_audience: agent:${agent_id}
     nas_jwks_url: ${portal_url}/.well-known/jwks.json
+# A small CPU model cannot carry Hermes' full tool belt: keep the relay (telegram) surface lean.
+platform_toolsets:
+  telegram: []
+agent:
+  system_prompt: "You are a helpful personal assistant. Answer in one or two short sentences."
+# Side tasks also call the LLM with large prompts; on a small CPU model they starve the reply.
+auxiliary:
+  background_review:
+    enabled: false
+  title_generation:
+    enabled: false

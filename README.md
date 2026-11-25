@@ -43,8 +43,8 @@ Against three real Hermes containers (`agent-a`/alice, `agent-b`/bob, `agent-c`/
    └───────────────┬────────────────────────────────────────────────┘
         host network (containers reach the gateway via host.docker.internal → 127.0.0.1)
    ┌──────────┬──────────┬──────────┬──────────┐
- hermes-a   hermes-b   hermes-c   fake-llm
- owner alice owner bob owner carol (OpenAI-compatible SSE, deterministic)
+ hermes-a   hermes-b   hermes-c   mhg-llm (llama.cpp, Qwen2.5 0.5B)  — or mhg-fake-llm with --llm fake
+ owner alice owner bob owner carol (OpenAI-compatible API on 127.0.0.1:18000)
 ```
 
 Listeners (ports from the `gateway:` section of `agents.yaml`, bound to loopback; use
@@ -55,16 +55,44 @@ Listeners (ports from the `gateway:` section of `agents.yaml`, bound to loopback
   https sleep URL). The certificate is signed by a local CA generated under `.mhg/` on first
   run and mounted into each container as its CA bundle.
 
-The fake LLM replies `[<agent-id>] reçu : <user text>`, so every reply says which agent
-produced it.
+### LLM
+
+`fleet.py up` runs a **real, tiny LLM** by default, chosen for speed over quality:
+Qwen2.5-0.5B-Instruct (Q4_K_M GGUF, ~0.4 GB, downloaded once into `.mhg/models/`; answers are
+short, often in English, sometimes off) served on CPU by the llama.cpp
+server image (`ghcr.io/ggml-org/llama.cpp:server`, OpenAI-compatible, tool-call template via
+`--jinja`). Two requests run in parallel, each with a 64k context (YaRN over the model's native
+32k; Hermes refuses less than 64k). No GPU needed.
+
+For better, French answers switch `MODEL_FILE`/`REAL_MODEL` in `scripts/fleet.py` to
+Qwen2.5-1.5B-Instruct (~1 GB). Measured with it on this host (14 cores, no GPU): first reply in
+a fresh session ~14 s, next replies ~2 s, short, in French and on topic; the 0.5B model is
+about 3x faster.
+
+Hermes is configured to fit such a model (`deploy/templates/config.yaml.tmpl`):
+- `agent.system_prompt` asks for one or two short sentences;
+- `platform_toolsets.telegram: []` — no tools on the relay surface. With Hermes' default tool
+  belt the prompt is ~12k tokens (minutes per reply on CPU) and a 1–2B model invents tool calls;
+- `auxiliary.background_review` and `auxiliary.title_generation` are disabled: these side calls
+  carry large prompts and starved the reply on CPU.
+
+Llama-3.2-1B-Instruct (~0.8 GB) was tried first: it drifted off-topic and into English under
+Hermes' prompt. CroissantLLM (French-first) was ruled out: its 2k context cannot hold Hermes'
+prompt.
+
+`fleet.py up --llm fake` uses the deterministic fake LLM instead: it replies
+`[<agent-id>] reçu : <user text>`, so every reply says which agent produced it. The e2e suite
+uses it.
 
 ## Prerequisites
 
 - Docker (the daemon must be reachable by your user).
 - [uv](https://docs.astral.sh/uv/) and Python 3.12+.
 - The Hermes image: `docker pull nousresearch/hermes-agent:v0.23.4`.
-  The fake LLM image (`mhg-fake-llm`) is built by `scripts/fleet.py up`.
-- Free ports: 18080, 18443 (gateway), 18000 (fake LLM), 18641-18643 (Hermes API servers).
+  `scripts/fleet.py up` pulls the llama.cpp server image and downloads the model on first run
+  (~1 GB); with `--llm fake` it builds the fake LLM image (`mhg-fake-llm`) instead.
+- Free ports: 18080, 18443 (gateway), 18000 (LLM), 18641-18643 (Hermes API servers),
+  19641-19643 (Hermes web UIs).
 
 ## Run
 
@@ -74,7 +102,7 @@ if the gateway is not there.
 ```sh
 uv sync
 uv run mhg                                    # terminal 1: the meta gateway
-uv run python scripts/fleet.py up             # terminal 2: fake LLM + 3 Hermes containers
+uv run python scripts/fleet.py up             # terminal 2: LLM + 3 Hermes containers
 ```
 
 - Open `http://localhost:18080/channel` to chat as alice, bob or carol with any bot (the UI
@@ -87,8 +115,9 @@ uv run python scripts/fleet.py up             # terminal 2: fake LLM + 3 Hermes 
   ```sh
   uv run python scripts/cron_demo.py agent-c            # default --schedule "every 3m"
   ```
-  At each fire, carol receives `Cronjob Response: bonjour-carol ... [agent-c] reçu : Dis
-  bonjour à carol` in her chat with `bot-c`, even if agent-c was asleep.
+  At each fire, carol receives `Cronjob Response: bonjour-carol ...` followed by the agent's
+  answer to the prompt in her chat with `bot-c`, even if agent-c was asleep (with `--llm fake`,
+  the answer is `[agent-c] reçu : Dis bonjour à carol`).
 - Tear down: stop the gateway first, then `uv run python scripts/fleet.py down` (removes the
   `mhg-*` containers, the agents' homes and `.mhg/chronos.json`, which lists the jobs of
   those homes: a gateway still running would rewrite it).
@@ -244,10 +273,10 @@ from the original plan, or a fact the plan could not know.
   - Each agent's API server binds `API_SERVER_HOST=127.0.0.1` on `API_SERVER_PORT=<api_port>`
     from `agents.yaml` (instead of `0.0.0.0:8642` + a port mapping). `cron.chronos.callback_url`
     is `http://127.0.0.1:<api_port>` and works both from the gateway and inside the container.
-  - The fake LLM is not on a shared network: it is published on `127.0.0.1:18000` and
+  - The LLM (real or fake) is not on a shared network: it is published on `127.0.0.1:18000` and
     `model.base_url` is `http://127.0.0.1:18000/v1`. No `mhg` Docker network is created.
-  - Hermes' other listeners use ephemeral ports; the dashboard is off unless `HERMES_DASHBOARD`
-    is set, so agents do not collide on the host.
+  - Hermes' other listeners use ephemeral ports, and each web UI gets its own
+    `dashboard_port`, so agents do not collide on the host.
 - Gateway ports come from `agents.yaml` (`gateway.http_port: 18080`, `https_port: 18443`);
   8080 is taken on this host.
 

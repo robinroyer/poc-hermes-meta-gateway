@@ -143,7 +143,7 @@ def fleet():
         gateway = None
         try:
             gateway = start_gateway(log)
-            subprocess.run([sys.executable, "scripts/fleet.py", "up", "--idle-minutes", "0.5"],
+            subprocess.run([sys.executable, "scripts/fleet.py", "up", "--idle-minutes", "0.5", "--llm", "fake"],
                            cwd=ROOT, check=True)
             yield
         finally:
