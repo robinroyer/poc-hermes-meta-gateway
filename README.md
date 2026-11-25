@@ -1,5 +1,11 @@
 # Meta Hermes Gateway (POC)
 
+[![Demo: a sleeping Hermes agent is woken by a message, then a cron created in its web UI shows up in the gateway admin](docs/demo/demo-preview.png)](docs/demo/demo.mp4)
+
+▶ **[Watch the demo (49 s)](docs/demo/demo.mp4)**: an agent asleep in the admin is woken by a
+message on the channel and answers; a cron created in its Hermes web UI then shows up in the
+gateway's admin, with its name and schedule, without waking anyone.
+
 **The question this POC answers:** can one gateway sit in front of many
 [Hermes](https://github.com/NousResearch/hermes-agent) agents, own their messaging channels
 and their cron schedules, and let every agent's machine **sleep when it is idle** — while
