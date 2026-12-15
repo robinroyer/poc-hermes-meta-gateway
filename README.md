@@ -81,10 +81,11 @@ anything but the cron catalogue, multi-instance gateways, and production-grade s
    │                          ← KataDriver (same, in Kata VMs)      │
    │                          ← GvisorDriver (same, under gVisor)   │
    └───────────────┬────────────────────────────────────────────────┘
-        host network (containers reach the gateway via host.docker.internal → 127.0.0.1)
-   ┌──────────┬──────────┬──────────┬──────────┐
- hermes-a   hermes-b   hermes-c   mhg-llm (llama.cpp, Qwen2.5 0.5B)  — or mhg-fake-llm with --llm fake
- owner alice owner bob owner carol (OpenAI-compatible API on 127.0.0.1:18000)
+        host loopback ── hostlink (agent ports 18080/18443 + LLM 18000 only)
+   ┌──────────┬──────────┬──────────┐   mhg-llm (llama.cpp, Qwen2.5 0.5B) — or mhg-fake-llm with
+ hermes-a   hermes-b   hermes-c         --llm fake (OpenAI-compatible API on 127.0.0.1:18000)
+ owner alice owner bob owner carol
+ mhg-net-a  mhg-net-b  mhg-net-c      one bridge network per agent: no agent reaches another
 ```
 
 Listeners (ports from the `gateway:` section of `agents.yaml`, bound to loopback; use
@@ -236,9 +237,9 @@ catalogue of the jobs Hermes provisioned through Chronos and adds their metadata
 ### Hermes web UI from the admin
 
 Each agent may declare a `dashboard_port` in `agents.yaml` (19641–19643 here). `fleet.py up`
-then starts Hermes' own web UI (its dashboard) in the container on `127.0.0.1:<dashboard_port>`
-(`HERMES_DASHBOARD=1`, `HERMES_DASHBOARD_HOST=127.0.0.1`, `HERMES_DASHBOARD_PORT`). Hermes
-requires no sign-in on a loopback bind.
+then starts Hermes' own web UI (its dashboard) in the container, published on
+`127.0.0.1:<dashboard_port>` (`HERMES_DASHBOARD=1`, `HERMES_DASHBOARD_HOST=0.0.0.0`,
+`HERMES_DASHBOARD_PORT`), behind a sign-in (see [Web UI sign-in](#web-ui-sign-in)).
 
 `/admin` shows an **interface** button per agent. It calls `POST /api/admin/agents/{id}/ui`,
 which logs `admin.ui_open`, wakes the agent if it sleeps, waits until it is `running` (504
@@ -308,29 +309,35 @@ docker run --rm --runtime io.containerd.kata.v2 busybox uname -r   # a guest ker
 
 No `daemon.json` change or Docker restart is needed. The user needs access to `/dev/kvm`.
 
-### Networking: the hostlink
+### Networking: one network per agent, and the hostlink
 
-A Kata VM cannot share the host network, which is how the Docker provider avoids the host
-firewall. With `--provider kata` (and `--provider gvisor`, see below), `fleet.py`:
-- puts the agents on their own bridge network, `mhg-sandbox`;
+Whatever the provider (`docker`, `kata` or `gvisor`), `fleet.py`:
+- puts each agent alone on its own bridge network, `mhg-net-<agent id>`, so no agent can reach
+  another one. No agent runs on the host network, and agents run without `NET_RAW` (no
+  hand-built packets);
 - publishes each agent's API server and web UI on the host loopback (`127.0.0.1:<api_port>`,
-  `127.0.0.1:<dashboard_port>`). Hermes binds them on `0.0.0.0` inside the VM. The gateway URLs
-  (`callback_url`, admin "interface" button) are unchanged;
+  `127.0.0.1:<dashboard_port>`). Hermes binds them on `0.0.0.0` inside its own network. The
+  gateway URLs (`callback_url`, admin "interface" button) are unchanged;
 - starts the **hostlink** (`scripts/hostlink.py`, in `python:3.12-slim`), which carries the
-  gateway ports (18080, 18443) and the LLM port (18000) from the bridge to the host loopback.
-  UFW drops bridge→host traffic, so the hostlink has two halves that meet on unix sockets in
-  `.mhg/hostlink/`: `mhg-hostlink` listens on the bridge, and `mhg-hostlink-host` runs on the
-  host network and connects to `127.0.0.1`. `host.docker.internal` is pinned to the bridge half,
-  so the agents' URLs and the TLS certificate do not change (TLS goes through it end to end).
+  gateway's agent ports (18080, 18443) and the LLM port (18000) from the agents' networks to the
+  host loopback, and nothing else. UFW drops bridge→host traffic, so the hostlink has two halves
+  that meet on unix sockets in `.mhg/hostlink/`: `mhg-hostlink` listens on every agent's
+  network, and `mhg-hostlink-host` runs on the host network and connects to `127.0.0.1`. It is a
+  TCP relay to those fixed ports, not a router (`net.ipv4.ip_forward=0` in its namespace). `host.docker.internal` is pinned to the bridge
+  half on each agent's network, so the agents' URLs and the TLS certificate do not change (TLS
+  goes through it end to end).
 
-Hermes' LLM URL is now `http://host.docker.internal:18000/v1` for both providers. With Docker,
-that name already resolves to `127.0.0.1`.
+Hermes' LLM URL is `http://host.docker.internal:18000/v1`. The real LLM runs with
+`--no-slots`: llama.cpp's `/slots` endpoint would show any agent the prompts of the others.
+The e2e suite checks the isolation from inside agent-a (scenario 1c): the gateway's agent
+ports answer through the hostlink, while agent-b's API server and web UI, and the gateway
+through the bridge's gateway address, do not.
 
 ### Web UI sign-in
 
-Hermes requires a sign-in on any non-loopback bind, so under Kata and gVisor each agent's web UI uses
-Hermes' basic-auth provider. The username is the agent id, and the password is derived from
-the master key (purpose `dashboard`). `fleet.py up --provider kata` prints both. The admin's
+Hermes requires a sign-in on any non-loopback bind, so each agent's web UI uses Hermes'
+basic-auth provider. The username is the agent id, and the password is derived from the
+master key (purpose `dashboard`). `fleet.py up` prints both. The admin's
 "interface" button opens the Hermes login page; sign in there once per agent.
 
 ### Measured on this host (fake LLM)
@@ -411,6 +418,10 @@ the fleet itself, so stop any running gateway and fleet first. It always runs
 and after the run. Scenarios, in order:
 
 1. all three agents connect;
+   - 1b: the gateway's agents port serves no human route (404);
+   - 1c: from inside agent-a, the gateway's agent ports answer through the hostlink, while
+     the UI port, agent-b's API server and web UI, and the gateway through the bridge's
+     gateway address do not;
 2. all three go idle and are suspended on their own (containers paused), with
    `idle.going_idle` and an accepted `idle.sleep` each;
 3. bob writing to bot-a is refused (`channel.rejected`), and agent-a stays asleep;
@@ -438,16 +449,9 @@ and after the run. Scenarios, in order:
   application/json`, so a cross-site page cannot act in a session. Any other server a user
   opens on `localhost` (any port) would receive that cookie: do not browse agent-served pages
   on `localhost`.
-- **Hermes web UIs have no sign-in.** They listen on `127.0.0.1` only, but since the
-  containers share the host loopback, an agent with tool access could reach another agent's
-  dashboard and control it. Accepted for this POC; Hermes' basic-auth provider
-  (`HERMES_DASHBOARD_BASIC_AUTH_USERNAME`/`_PASSWORD`) would close it.
-- **Hermes runs on the host network** (see below), so agents share the host's network
-  namespace and need unique fixed ports. With `--provider kata` or `gvisor` they do not: each
-  agent only reaches the gateway and the LLM ports through the hostlink. They still share the
-  `mhg-sandbox` bridge,
-  though, so an agent can reach another one's API server (it needs that agent's key) and web UI
-  (it needs that agent's login).
+- **Agents keep internet access** through their bridge (Docker's NAT); only the host and the
+  other agents are out of reach.
+- **The LLM is shared**: every agent's requests go to the same llama.cpp server.
 - **Wake shortly after a pause is slow.** An agent woken less than about 60 s after it was
   paused waits for the rest of Hermes' re-dial hold (see below). `--mode stop` avoids it.
 - The wake token appears in the gateway's access log (sleep URL query string).
@@ -458,22 +462,17 @@ Verified against `nousresearch/hermes-agent:v0.23.4` (its `gateway/` and `plugin
 Hermes `main@2506f5b`) during the real-container smoke test. Each item below is a deviation
 from the original plan, or a fact the plan could not know.
 
-### Networking: Hermes runs on the host network
+### Networking: agents reach the host through the hostlink
 - **Why:** the host firewall (UFW) drops traffic from Docker bridges to host ports that are
-  not published by Docker. Hermes containers on a bridge network (`mhg` or the default one)
-  timed out on `host.docker.internal:18080` (`relay error: timed out during opening handshake`).
-  Loopback is always allowed.
-- **How:** `scripts/fleet.py` starts Hermes with `network_mode=host` and pins
-  `host.docker.internal` to `127.0.0.1` (`extra_hosts`). URLs and the TLS certificate
-  (which covers `host.docker.internal`) are unchanged.
-- Consequences:
-  - Each agent's API server binds `API_SERVER_HOST=127.0.0.1` on `API_SERVER_PORT=<api_port>`
-    from `agents.yaml` (instead of `0.0.0.0:8642` + a port mapping). `cron.chronos.callback_url`
-    is `http://127.0.0.1:<api_port>` and works both from the gateway and inside the container.
-  - The LLM (real or fake) is not on a shared network: it is published on `127.0.0.1:18000` and
-    `model.base_url` is `http://127.0.0.1:18000/v1`. No `mhg` Docker network is created.
-  - Hermes' other listeners use ephemeral ports, and each web UI gets its own
-    `dashboard_port`, so agents do not collide on the host.
+  not published by Docker. Hermes containers on a bridge network timed out on
+  `host.docker.internal:18080` (`relay error: timed out during opening handshake`). The POC
+  first ran Hermes on the host network instead, which let every agent reach the others and
+  every local service; it now uses one bridge per agent and the hostlink (see
+  [Networking](#networking-one-network-per-agent-and-the-hostlink)).
+- Each agent's API server binds `0.0.0.0:<api_port>` (`API_SERVER_PORT` from `agents.yaml`)
+  inside its network and is published on `127.0.0.1:<api_port>`. `cron.chronos.callback_url`
+  is `http://127.0.0.1:<api_port>`, which the gateway reaches through that published port.
+- The LLM (real or fake) is published on `127.0.0.1:18000` and reached through the hostlink.
 - Gateway ports come from `agents.yaml` (`gateway.http_port: 18080`, `https_port: 18443`,
   `ui_port: 18090`);
   8080 is taken on this host.
@@ -538,5 +537,5 @@ from the original plan, or a fact the plan could not know.
 
 ### Noise you can ignore
 - `⚠ install out of sync (pnpm: not installed or outdated)` on every `hermes` invocation.
-- `[Api_Server] API server is network-accessible` only appears when binding `0.0.0.0`
-  (not the case any more).
+- `[Api_Server] API server is network-accessible`: each agent's API server binds `0.0.0.0`
+  inside its own network (only published on the host loopback), and it requires its key.
