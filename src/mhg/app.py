@@ -143,9 +143,9 @@ async def serve(settings: Settings, driver: MachineDriver, host: str = DEFAULT_H
 
 
 def print_logins(settings: Settings) -> None:
-    print(f"UI sign-in on http://localhost:{settings.ui_port}/login:")
-    for user, password in user_passwords(settings).items():
-        print(f"  {user} / {password}")
+    lines = [f"UI sign-in on http://localhost:{settings.ui_port}/login:",
+             *(f"  {user} / {password}" for user, password in user_passwords(settings).items())]
+    print("\n".join(lines), flush=True)  # before the gateway's logs, even when redirected to a file
 
 
 def main(argv: list[str] | None = None) -> None:
