@@ -29,7 +29,8 @@ otherwise hold themselves — the channel connections and the cron timers. This 
 Machines are Docker containers here (`docker pause`/`unpause`), behind a small
 `MachineDriver` interface so another infrastructure (VMs, Fly, Proxmox…) can be plugged in.
 A second provider runs each agent in its own lightweight VM with
-[Kata Containers](https://katacontainers.io/) (see [Kata Containers provider](#kata-containers-provider)).
+[Kata Containers](https://katacontainers.io/) (see [Kata Containers provider](#kata-containers-provider)), and a third one in a
+[gVisor](https://gvisor.dev/) sandbox (see [gVisor provider](#gvisor-provider)).
 
 ## What is tested
 
@@ -78,6 +79,7 @@ anything but the cron catalogue, multi-instance gateways, and production-grade s
    │ lifecycle  per-agent state machine, https /sleep and /wake     │
    │ machines   MachineDriver ← DockerDriver (pause|stop mode)      │
    │                          ← KataDriver (same, in Kata VMs)      │
+   │                          ← GvisorDriver (same, under gVisor)   │
    └───────────────┬────────────────────────────────────────────────┘
         host network (containers reach the gateway via host.docker.internal → 127.0.0.1)
    ┌──────────┬──────────┬──────────┬──────────┐
@@ -133,6 +135,7 @@ uses it.
   19641-19643 (Hermes web UIs).
 - Only for the Kata provider: Kata Containers and KVM (see
   [Kata Containers provider](#kata-containers-provider)).
+- Only for the gVisor provider: `runsc` registered in Docker (see [gVisor provider](#gvisor-provider)).
 
 ## Run
 
@@ -283,8 +286,8 @@ No `daemon.json` change or Docker restart is needed. The user needs access to `/
 ### Networking: the hostlink
 
 A Kata VM cannot share the host network, which is how the Docker provider avoids the host
-firewall. With `--provider kata`, `fleet.py`:
-- puts the agents on their own bridge network, `mhg-kata`;
+firewall. With `--provider kata` (and `--provider gvisor`, see below), `fleet.py`:
+- puts the agents on their own bridge network, `mhg-sandbox`;
 - publishes each agent's API server and web UI on the host loopback (`127.0.0.1:<api_port>`,
   `127.0.0.1:<dashboard_port>`). Hermes binds them on `0.0.0.0` inside the VM. The gateway URLs
   (`callback_url`, admin "interface" button) are unchanged;
@@ -300,7 +303,7 @@ that name already resolves to `127.0.0.1`.
 
 ### Web UI sign-in
 
-Hermes requires a sign-in on any non-loopback bind, so under Kata each agent's web UI uses
+Hermes requires a sign-in on any non-loopback bind, so under Kata and gVisor each agent's web UI uses
 Hermes' basic-auth provider. The username is the agent id, and the password is derived from
 the master key (purpose `dashboard`). `fleet.py up --provider kata` prints both. The admin's
 "interface" button opens the Hermes login page; sign in there once per agent.
@@ -313,14 +316,68 @@ the master key (purpose `dashboard`). `fleet.py up --provider kata` prints both.
   wake → relay handshake 0.11 s, message → reply 2.42 s.
 - `MHG_PROVIDER=kata uv run pytest -m e2e -s -v`: all 6 scenarios pass in about 13 min.
 
+## gVisor provider
+
+`--provider gvisor` runs each Hermes agent in a [gVisor](https://gvisor.dev/) sandbox: Docker
+still manages the container, but the `runsc` runtime puts it behind gVisor's user-space kernel
+(the Sentry), which answers the agent's system calls instead of the host kernel. There is no VM
+and no guest kernel to boot. The gateway logic is unchanged.
+
+```sh
+uv run mhg --provider gvisor                                 # terminal 1
+uv run python scripts/fleet.py up --provider gvisor          # terminal 2
+```
+
+`GvisorDriver` (`src/mhg/machines/gvisor.py`) shares `SandboxedDriver` with `KataDriver`: same
+pause/stop lifecycle, and it refuses a container that does not run on `runsc`. Networking (bridge
++ hostlink) and the web UI sign-in are the same as for Kata.
+
+### Host setup
+
+Verified with gVisor release-20261207.4 (`systrap` platform, no KVM needed) on Ubuntu 24.04 with
+Docker 29 (systemd cgroup driver):
+
+```sh
+U=https://storage.googleapis.com/gvisor/releases/release/latest/$(uname -m)
+curl -fLO $U/gvisor.tar.bz2 -fLO $U/gvisor.tar.bz2.sha512 && sha512sum -c gvisor.tar.bz2.sha512
+mkdir gvisor && tar -xjf gvisor.tar.bz2 -C gvisor          # runsc, its shim and gvisor-bin/
+sudo cp -r gvisor/runsc gvisor/containerd-shim-runsc-v1 gvisor/gvisor-bin /usr/local/bin/
+sudo runsc install && sudo systemctl reload docker        # registers the `runsc` runtime
+docker run --rm --runtime runsc busybox uname -r           # 4.19.0-gvisor, not the host's kernel
+```
+
+`systemctl reload` re-reads `daemon.json` without stopping running containers. Use the
+`runsc` runtime that `runsc install` registers: on this host, the containerd shim
+(`--runtime io.containerd.runsc.v1`) starts a sandbox that dies at once (exit 128) under
+Docker's systemd cgroup driver.
+
+### Measured on this host (fake LLM, one agent)
+
+| | Docker (runc) | Kata | gVisor |
+|---|---|---|---|
+| RAM, awake | ~460 MB | ~1050 MB | ~515 MB |
+| RAM, paused | ~460 MB | ~1050 MB | ~515 MB |
+| `fleet.py up` → relay connected | 23 s | 61–73 s | 32 s |
+| Wake after a 65 s pause: → relay handshake | 0.02 s | 0.11 s | 0.39 s |
+| Wake after a 65 s pause: message → reply | 1.8 s | 2.4 s | 8.4 s |
+
+RAM is the container's cgroup (`memory.current`) for Docker and gVisor (under gVisor, ~460 MB of
+it is the Sentry's memory file), and the RSS of QEMU, virtiofsd and the shim for Kata (QEMU keeps
+every page the guest touched: ~860 MB). `docker pause` frees no memory with any runtime; only
+`--mode stop` does. Latencies come from the e2e suite (scenario 4). The gVisor reply is slower:
+Hermes' work on a message goes through the Sentry's system calls.
+`MHG_PROVIDER=gvisor uv run pytest -m e2e -s -v`: all 6 scenarios pass in about 14 min.
+
 ## Tests
 
 ```sh
 uv run pytest                  # unit suite: no Docker, fake driver and scripted fake Hermes
 uv run pytest -m docker        # Docker driver test: needs a local Docker daemon
 uv run pytest -m kata          # Kata driver test: pause/stop a real Kata VM
+uv run pytest -m gvisor        # gVisor driver test: pause/stop a real gVisor sandbox
 uv run pytest -m e2e -s -v     # end-to-end against the 3 real containers (~12 min)
 MHG_PROVIDER=kata uv run pytest -m e2e -s -v   # the same scenarios with the agents in Kata VMs
+MHG_PROVIDER=gvisor uv run pytest -m e2e -s -v # the same scenarios in gVisor sandboxes
 ```
 
 The e2e suite starts the gateway (`python -m mhg.app`, log in `.mhg/e2e-gateway.log`) and
@@ -365,8 +422,9 @@ and after the run. Scenarios, in order:
   dashboard and control it. Accepted for this POC; Hermes' basic-auth provider
   (`HERMES_DASHBOARD_BASIC_AUTH_USERNAME`/`_PASSWORD`) would close it.
 - **Hermes runs on the host network** (see below), so agents share the host's network
-  namespace and need unique fixed ports. With `--provider kata` they do not: each VM only reaches
-  the gateway and the LLM ports through the hostlink. They still share the `mhg-kata` bridge,
+  namespace and need unique fixed ports. With `--provider kata` or `gvisor` they do not: each
+  agent only reaches the gateway and the LLM ports through the hostlink. They still share the
+  `mhg-sandbox` bridge,
   though, so an agent can reach another one's API server (it needs that agent's key) and web UI
   (it needs that agent's login).
 - **Wake shortly after a pause is slow.** An agent woken less than about 60 s after it was

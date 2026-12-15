@@ -2,6 +2,7 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
@@ -86,24 +87,26 @@ def test_off_loopback_the_dashboard_signs_in_with_a_per_agent_password(tmp_path)
     assert "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD" not in agent_env(settings, agent)
 
 
-def test_a_kata_agent_runs_in_a_vm_publishes_its_ports_on_loopback_and_reaches_the_host_via_the_hostlink(
-        tmp_path):
+@pytest.mark.parametrize("provider, runtime", [("kata", "io.containerd.kata.v2"),
+                                               ("gvisor", "runsc")])
+def test_a_sandboxed_agent_runs_on_its_runtime_publishes_its_ports_on_loopback_and_reaches_the_host_via_the_hostlink(
+        tmp_path, provider, runtime):
     agent = AgentConfig("agent-a", "bot-a", "alice", 18641, dashboard_port=19641)
     settings = Settings(agents=(agent,), master_key=b"m" * 32, state_dir=tmp_path)
-    assert fleet.kata_placement(settings, agent, "172.30.0.2") == {
-        "runtime": "io.containerd.kata.v2",
-        "network": "mhg-kata",
+    assert fleet.sandbox_placement(settings, agent, "172.30.0.2", fleet.SANDBOX_RUNTIMES[provider]) == {
+        "runtime": runtime,
+        "network": "mhg-sandbox",
         "extra_hosts": {"host.docker.internal": "172.30.0.2"},
         "ports": {"18641/tcp": ("127.0.0.1", 18641), "19641/tcp": ("127.0.0.1", 19641)},
     }
 
 
-def test_the_hostlink_carries_the_gateway_and_llm_ports_from_the_kata_bridge_to_the_host(tmp_path):
+def test_the_hostlink_carries_the_gateway_and_llm_ports_from_the_sandbox_bridge_to_the_host(tmp_path):
     settings = Settings(agents=(), master_key=b"m" * 32, state_dir=tmp_path,
                         http_port=18080, https_port=18443)
     host_side = fleet.hostlink_run_args(settings, "host")
     bridge_side = fleet.hostlink_run_args(settings, "bridge")
     assert host_side["command"] == ["python", "/hostlink.py", "host", "/links", "18080", "18443", "18000"]
-    assert host_side["network_mode"] == "host" and bridge_side["network"] == "mhg-kata"
+    assert host_side["network_mode"] == "host" and bridge_side["network"] == "mhg-sandbox"
     assert host_side["volumes"] == bridge_side["volumes"]  # both halves share the socket directory
     assert host_side["volumes"][str((tmp_path / "hostlink").resolve())] == {"bind": "/links", "mode": "rw"}

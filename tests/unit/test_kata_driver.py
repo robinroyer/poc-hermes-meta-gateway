@@ -21,9 +21,12 @@ class FakeContainer:
         self.calls.append("unpause")
 
 
+def client_for(container: FakeContainer) -> SimpleNamespace:
+    return SimpleNamespace(containers=SimpleNamespace(get=lambda name: container))
+
+
 def driver_for(container: FakeContainer) -> KataDriver:
-    client = SimpleNamespace(containers=SimpleNamespace(get=lambda name: container))
-    return KataDriver(client=client)
+    return KataDriver(client=client_for(container))
 
 
 async def test_drives_a_container_on_the_kata_runtime():

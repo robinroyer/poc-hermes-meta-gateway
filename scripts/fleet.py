@@ -1,5 +1,6 @@
 """Start/stop the POC fleet: an LLM (real llama.cpp or fake) + one Hermes container per agent,
-either a plain Docker container or one running in a Kata VM (--provider kata)."""
+either a plain Docker container, one running in a Kata VM (--provider kata) or one in a gVisor
+sandbox (--provider gvisor)."""
 
 from __future__ import annotations
 
@@ -16,6 +17,7 @@ from docker.errors import NotFound
 
 from mhg.config import API, DASHBOARD, NOUS, RELAY, WAKE, AgentConfig, Settings, load_settings
 from mhg.machines.docker import container_name
+from mhg.machines.gvisor import GVISOR_RUNTIME
 from mhg.machines.kata import KATA_RUNTIME
 from mhg.tls import ensure_tls
 
@@ -40,11 +42,12 @@ CA_BUNDLE_IN_CONTAINER = "/opt/mhg/ca-bundle.pem"
 # gateway, while loopback is always allowed. host.docker.internal is pinned to loopback
 # so URLs and the TLS certificate stay the same.
 LOOPBACK = "127.0.0.1"
-# Kata VMs cannot share the host network. They sit on their own bridge, publish their ports on
-# the host loopback, and reach the host through the hostlink (scripts/hostlink.py), to which
-# host.docker.internal is pinned instead.
+# Sandboxed agents (Kata VMs, gVisor) do not share the host network. They sit on their own
+# bridge, publish their ports on the host loopback, and reach the host through the hostlink
+# (scripts/hostlink.py), to which host.docker.internal is pinned instead.
+SANDBOX_RUNTIMES = {"kata": KATA_RUNTIME, "gvisor": GVISOR_RUNTIME}
 ANY_ADDRESS = "0.0.0.0"
-KATA_NETWORK = "mhg-kata"
+SANDBOX_NETWORK = "mhg-sandbox"
 HOSTLINK_IMAGE = "python:3.12-slim"
 HOSTLINK_SCRIPT = ROOT / "scripts" / "hostlink.py"
 HOSTLINK_NAMES = {"host": "mhg-hostlink-host", "bridge": "mhg-hostlink"}
@@ -113,11 +116,11 @@ def host_network_placement(settings: Settings) -> dict:
     return {"network_mode": "host", "extra_hosts": {settings.public_host: LOOPBACK}}
 
 
-def kata_placement(settings: Settings, agent: AgentConfig, hostlink_ip: str) -> dict:
+def sandbox_placement(settings: Settings, agent: AgentConfig, hostlink_ip: str, runtime: str) -> dict:
     ports = [port for port in (agent.api_port, agent.dashboard_port) if port is not None]
     return {
-        "runtime": KATA_RUNTIME,
-        "network": KATA_NETWORK,
+        "runtime": runtime,
+        "network": SANDBOX_NETWORK,
         "extra_hosts": {settings.public_host: hostlink_ip},
         "ports": {f"{port}/tcp": (LOOPBACK, port) for port in ports},
     }
@@ -132,7 +135,7 @@ def hostlink_run_args(settings: Settings, side: str) -> dict:
         "user": f"{os.getuid()}:{os.getgid()}",  # the sockets stay ours, so down can delete them
         "volumes": {str(HOSTLINK_SCRIPT): {"bind": "/hostlink.py", "mode": "ro"},
                     str(links.resolve()): {"bind": "/links", "mode": "rw"}},
-        **({"network_mode": "host"} if side == "host" else {"network": KATA_NETWORK}),
+        **({"network_mode": "host"} if side == "host" else {"network": SANDBOX_NETWORK}),
     }
 
 
@@ -184,19 +187,19 @@ def _start_real_llm(client, settings: Settings) -> None:
 
 
 def _start_hostlink(client, settings: Settings) -> str:
-    """Start both halves of the hostlink; return the address the Kata VMs reach the host at."""
+    """Start both halves of the hostlink; return the address sandboxed agents reach the host at."""
     (settings.state_dir / "hostlink").mkdir(parents=True, exist_ok=True)
     try:
-        client.networks.get(KATA_NETWORK)
+        client.networks.get(SANDBOX_NETWORK)
     except NotFound:
-        client.networks.create(KATA_NETWORK, driver="bridge")
+        client.networks.create(SANDBOX_NETWORK, driver="bridge")
     for side, name in HOSTLINK_NAMES.items():
         _remove(client, name)
         args = hostlink_run_args(settings, side)
         container = client.containers.run(args.pop("image"), args.pop("command"), name=name,
                                           detach=True, **args)
     container.reload()  # the bridge half, the last one started
-    return container.attrs["NetworkSettings"]["Networks"][KATA_NETWORK]["IPAddress"]
+    return container.attrs["NetworkSettings"]["Networks"][SANDBOX_NETWORK]["IPAddress"]
 
 
 def _start_agent(client, agent: AgentConfig, home: Path, ca_bundle: Path, environment: dict,
@@ -221,14 +224,15 @@ def up(settings: Settings, idle_minutes: float, only: str | None, llm: str, prov
         _start_real_llm(client, settings)
     else:
         _start_fake_llm(client)
-    hostlink_ip = _start_hostlink(client, settings) if provider == "kata" else None
+    runtime = SANDBOX_RUNTIMES.get(provider)
+    hostlink_ip = _start_hostlink(client, settings) if runtime else None
     for agent in settings.agents:
         if only and agent.id != only:
             continue
         home = render_home(settings, agent, idle_minutes, model_name(llm, agent))
         if hostlink_ip:
             environment = agent_env(settings, agent, bind=ANY_ADDRESS)
-            placement = kata_placement(settings, agent, hostlink_ip)
+            placement = sandbox_placement(settings, agent, hostlink_ip, runtime)
         else:
             environment, placement = agent_env(settings, agent), host_network_placement(settings)
         _start_agent(client, agent, home, tls.ca_bundle, environment, placement)
@@ -248,7 +252,7 @@ def down(settings: Settings) -> None:
     for name in [REAL_LLM_NAME, FAKE_LLM_NAME, *HOSTLINK_NAMES.values(),
                  *(container_name(a.id) for a in settings.agents)]:
         _remove(client, name)
-    _remove_network(client, KATA_NETWORK)
+    _remove_network(client, SANDBOX_NETWORK)
     shutil.rmtree(settings.state_dir / "agents", ignore_errors=True)
     shutil.rmtree(settings.state_dir / "hostlink", ignore_errors=True)
     settings.chronos_store.unlink(missing_ok=True)  # it lists the jobs of the homes just removed
@@ -263,8 +267,9 @@ def main() -> None:
     parser.add_argument("--only", help="start a single agent")
     parser.add_argument("--llm", choices=["real", "fake"], default="real",
                         help="real: Qwen2.5 0.5B on llama.cpp (CPU); fake: deterministic echo for tests")
-    parser.add_argument("--provider", choices=["docker", "kata"], default="docker",
-                        help="docker: containers on the host network; kata: each one in a Kata VM")
+    parser.add_argument("--provider", choices=["docker", *SANDBOX_RUNTIMES], default="docker",
+                        help="docker: containers on the host network; kata: each one in a Kata VM; "
+                             "gvisor: each one in a gVisor sandbox")
     args = parser.parse_args()
     settings = load_settings(args.agents, args.state_dir)
     if args.command == "up":
