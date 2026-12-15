@@ -351,6 +351,23 @@ docker run --rm --runtime runsc busybox uname -r           # 4.19.0-gvisor, not 
 (`--runtime io.containerd.runsc.v1`) starts a sandbox that dies at once (exit 128) under
 Docker's systemd cgroup driver.
 
+### Measured on this host (fake LLM, one agent)
+
+| | Docker (runc) | Kata | gVisor |
+|---|---|---|---|
+| RAM, awake | ~460 MB | ~1050 MB | ~515 MB |
+| RAM, paused | ~460 MB | ~1050 MB | ~515 MB |
+| `fleet.py up` → relay connected | 23 s | 61–73 s | 32 s |
+| Wake after a 65 s pause: → relay handshake | 0.02 s | 0.11 s | 0.39 s |
+| Wake after a 65 s pause: message → reply | 1.8 s | 2.4 s | 8.4 s |
+
+RAM is the container's cgroup (`memory.current`) for Docker and gVisor (under gVisor, ~460 MB of
+it is the Sentry's memory file), and the RSS of QEMU, virtiofsd and the shim for Kata (QEMU keeps
+every page the guest touched: ~860 MB). `docker pause` frees no memory with any runtime; only
+`--mode stop` does. Latencies come from the e2e suite (scenario 4). The gVisor reply is slower:
+Hermes' work on a message goes through the Sentry's system calls.
+`MHG_PROVIDER=gvisor uv run pytest -m e2e -s -v`: all 6 scenarios pass in about 14 min.
+
 ## Tests
 
 ```sh
