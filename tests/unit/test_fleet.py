@@ -7,7 +7,7 @@ import yaml
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 import fleet
 from fleet import agent_env, render_home
-from mhg.config import NOUS, RELAY, WAKE, AgentConfig, Settings
+from mhg.config import DASHBOARD, NOUS, RELAY, WAKE, AgentConfig, Settings
 
 
 def test_render_home_and_env(tmp_path):
@@ -17,7 +17,7 @@ def test_render_home_and_env(tmp_path):
     home = render_home(settings, agent, idle_minutes=0.5, model="agent-a")
     config = yaml.safe_load((home / "config.yaml").read_text())
     assert config["model"]["default"] == "agent-a"
-    assert config["model"]["base_url"] == "http://127.0.0.1:18000/v1"
+    assert config["model"]["base_url"] == "http://host.docker.internal:18000/v1"
     assert config["cron"]["chronos"]["expected_audience"] == "agent:agent-a"
     assert config["cron"]["chronos"]["portal_url"] == "http://host.docker.internal:18080"
     auth = json.loads((home / "auth.json").read_text())
@@ -39,9 +39,12 @@ def test_down_removes_the_homes_and_the_cron_catalogue_that_lists_their_jobs(tmp
     (tmp_path / "agents" / "agent-a").mkdir(parents=True)
     settings.chronos_store.write_text("[]")
     monkeypatch.setattr(fleet, "_remove", lambda client, name: None)
+    monkeypatch.setattr(fleet, "_remove_network", lambda client, name: None)
+    (tmp_path / "hostlink").mkdir()
     monkeypatch.setattr(fleet.docker, "from_env", lambda: None)
     fleet.down(settings)
     assert not settings.chronos_store.exists() and not (tmp_path / "agents").exists()
+    assert not (tmp_path / "hostlink").exists()
     fleet.down(settings)  # nothing left to delete is not an error
 
 
@@ -71,3 +74,36 @@ def test_the_real_llm_runs_llama_cpp_with_a_long_context_on_loopback(tmp_path):
     assert "--jinja" in command  # chat template with tool calls
     assert run["ports"] == {"8000/tcp": ("127.0.0.1", 18000)}
     assert run["volumes"] == {str((tmp_path / "models").resolve()): {"bind": "/models", "mode": "ro"}}
+
+
+def test_off_loopback_the_dashboard_signs_in_with_a_per_agent_password(tmp_path):
+    agent = AgentConfig("agent-a", "bot-a", "alice", 18641, dashboard_port=19641)
+    settings = Settings(agents=(agent,), master_key=b"m" * 32, state_dir=tmp_path)
+    env = agent_env(settings, agent, bind="0.0.0.0")
+    assert (env["API_SERVER_HOST"], env["HERMES_DASHBOARD_HOST"]) == ("0.0.0.0", "0.0.0.0")
+    assert env["HERMES_DASHBOARD_BASIC_AUTH_USERNAME"] == "agent-a"
+    assert env["HERMES_DASHBOARD_BASIC_AUTH_PASSWORD"] == settings.secret("agent-a", DASHBOARD)
+    assert "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD" not in agent_env(settings, agent)
+
+
+def test_a_kata_agent_runs_in_a_vm_publishes_its_ports_on_loopback_and_reaches_the_host_via_the_hostlink(
+        tmp_path):
+    agent = AgentConfig("agent-a", "bot-a", "alice", 18641, dashboard_port=19641)
+    settings = Settings(agents=(agent,), master_key=b"m" * 32, state_dir=tmp_path)
+    assert fleet.kata_placement(settings, agent, "172.30.0.2") == {
+        "runtime": "io.containerd.kata.v2",
+        "network": "mhg-kata",
+        "extra_hosts": {"host.docker.internal": "172.30.0.2"},
+        "ports": {"18641/tcp": ("127.0.0.1", 18641), "19641/tcp": ("127.0.0.1", 19641)},
+    }
+
+
+def test_the_hostlink_carries_the_gateway_and_llm_ports_from_the_kata_bridge_to_the_host(tmp_path):
+    settings = Settings(agents=(), master_key=b"m" * 32, state_dir=tmp_path,
+                        http_port=18080, https_port=18443)
+    host_side = fleet.hostlink_run_args(settings, "host")
+    bridge_side = fleet.hostlink_run_args(settings, "bridge")
+    assert host_side["command"] == ["python", "/hostlink.py", "host", "/links", "18080", "18443", "18000"]
+    assert host_side["network_mode"] == "host" and bridge_side["network"] == "mhg-kata"
+    assert host_side["volumes"] == bridge_side["volumes"]  # both halves share the socket directory
+    assert host_side["volumes"][str((tmp_path / "hostlink").resolve())] == {"bind": "/links", "mode": "rw"}

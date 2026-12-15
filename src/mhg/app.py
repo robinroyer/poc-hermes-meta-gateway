@@ -21,6 +21,7 @@ from mhg.hermes_jobs import HermesJobsClient
 from mhg.lifecycle import Lifecycle
 from mhg.machines.base import MachineDriver
 from mhg.machines.docker import DockerDriver
+from mhg.machines.kata import KataDriver
 from mhg.registry import Registry
 from mhg.relay import RelayHub
 from mhg.tls import ensure_tls, server_ssl_context
@@ -37,6 +38,8 @@ HERMES_REDIAL_SETTLE_S = 2.0
 
 # Hermes runs on the host network and reaches the gateway over loopback.
 DEFAULT_HOST = "127.0.0.1"
+
+DRIVERS = {"docker": DockerDriver, "kata": KataDriver}
 
 
 @dataclass
@@ -132,6 +135,8 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="mhg", description="Meta Hermes Gateway POC")
     parser.add_argument("--agents", type=Path, default=Path("agents.yaml"))
     parser.add_argument("--state-dir", type=Path, default=Path(".mhg"))
+    parser.add_argument("--provider", choices=sorted(DRIVERS), default="docker",
+                        help="docker: plain containers; kata: each container in a Kata VM")
     parser.add_argument("--mode", choices=["pause", "stop"], default="pause")
     parser.add_argument("--host", default=DEFAULT_HOST)
     parser.add_argument("--min-uptime-minutes", type=float,
@@ -142,7 +147,7 @@ def main(argv: list[str] | None = None) -> None:
     settings = load_settings(args.agents, args.state_dir)
     if args.min_uptime_minutes is not None:
         settings = replace(settings, min_uptime_minutes=args.min_uptime_minutes)
-    asyncio.run(serve(settings, DockerDriver(mode=args.mode), host=args.host))
+    asyncio.run(serve(settings, DRIVERS[args.provider](mode=args.mode), host=args.host))
 
 
 if __name__ == "__main__":

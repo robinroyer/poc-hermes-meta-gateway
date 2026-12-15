@@ -78,7 +78,7 @@ def test_gateway_binds_loopback_by_default(monkeypatch):
 
     monkeypatch.setattr("mhg.app.serve", fake_serve)
     monkeypatch.setattr("mhg.app.load_settings", lambda *_: None)
-    monkeypatch.setattr("mhg.app.DockerDriver", lambda mode: None)
+    monkeypatch.setattr("mhg.app.DRIVERS", {"docker": lambda mode: None})
     main([])
     assert bound["host"] == "127.0.0.1"
 
@@ -91,9 +91,22 @@ def test_minimum_uptime_can_be_overridden_on_the_command_line(monkeypatch, tmp_p
 
     monkeypatch.setattr("mhg.app.serve", fake_serve)
     monkeypatch.setattr("mhg.app.load_settings", lambda *_: settings(tmp_path))
-    monkeypatch.setattr("mhg.app.DockerDriver", lambda mode: None)
+    monkeypatch.setattr("mhg.app.DRIVERS", {"docker": lambda mode: None})
     main(["--min-uptime-minutes", "2"])
     assert served["settings"].min_uptime_minutes == 2
+
+
+def test_the_kata_provider_drives_kata_vms_in_the_chosen_mode(monkeypatch):
+    served = {}
+
+    async def fake_serve(settings, driver, host):
+        served["driver"] = driver
+
+    monkeypatch.setattr("mhg.app.serve", fake_serve)
+    monkeypatch.setattr("mhg.app.load_settings", lambda *_: None)
+    monkeypatch.setattr("mhg.app.DRIVERS", {"docker": None, "kata": lambda mode: ("kata", mode)})
+    main(["--provider", "kata", "--mode", "stop"])
+    assert served["driver"] == ("kata", "stop")
 
 
 def test_services_have_no_jobs_client_without_a_session_getter(tmp_path):

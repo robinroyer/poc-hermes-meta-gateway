@@ -14,6 +14,7 @@ RELAY = "relay"  # relay WS upgrade secret
 NOUS = "nous"  # fake Nous access token, identifies the agent on the NAS API
 WAKE = "wake"  # token in the sleep/wake URLs
 API = "api"  # Hermes API_SERVER_KEY
+DASHBOARD = "dashboard"  # Hermes web UI password, required off loopback (Kata VMs)
 
 
 @dataclass(frozen=True)
