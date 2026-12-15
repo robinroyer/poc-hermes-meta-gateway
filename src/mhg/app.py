@@ -13,6 +13,7 @@ import aiohttp
 from aiohttp import web
 
 from mhg.admin import add_admin_routes
+from mhg.auth import Auth, user_passwords
 from mhg.channel import ChannelService
 from mhg.channel_crons import ChannelCrons
 from mhg.chronos import ChronosNas, HttpPost, JwtSigner
@@ -82,10 +83,18 @@ def build_services(
     return Services(registry, lifecycle, relay, chronos, channel, channel_crons, transcripts, driver, jobs)
 
 
-def build_http_app(settings: Settings, services: Services) -> web.Application:
+def build_agent_app(services: Services) -> web.Application:
+    """What the agents call: the relay, the Chronos NAS and its JWKS."""
     app = web.Application()
     services.relay.add_routes(app)
     services.chronos.add_routes(app)
+    return app
+
+
+def build_ui_app(services: Services, auth: Auth) -> web.Application:
+    """What humans use, behind a sign-in: the channel, its crons and the admin."""
+    app = web.Application()
+    auth.add_routes(app)
     services.channel.add_routes(app)
     services.channel_crons.add_routes(app)
     add_admin_routes(app, services.registry, services.lifecycle, services.relay,
@@ -117,19 +126,26 @@ async def serve(settings: Settings, driver: MachineDriver, host: str = DEFAULT_H
         services.chronos.restore()  # a past-due fire waits for its agent, which needs the listeners
         runners = []
         for app, port, ssl_context in (
-            (build_http_app(settings, services), settings.http_port, None),
+            (build_agent_app(services), settings.http_port, None),
             (build_https_app(settings, services), settings.https_port, server_ssl_context(tls)),
+            (build_ui_app(services, Auth.from_settings(settings)), settings.ui_port, None),
         ):
             runner = web.AppRunner(app)
             await runner.setup()
             await web.TCPSite(runner, host, port, ssl_context=ssl_context).start()
             runners.append(runner)
-        logger.info("meta gateway up: http://localhost:%s/admin", settings.http_port)
+        logger.info("meta gateway up: http://localhost:%s/admin", settings.ui_port)
         try:
             await asyncio.Event().wait()
         finally:
             for runner in runners:
                 await runner.cleanup()
+
+
+def print_logins(settings: Settings) -> None:
+    lines = [f"UI sign-in on http://localhost:{settings.ui_port}/login:",
+             *(f"  {user} / {password}" for user, password in user_passwords(settings).items())]
+    print("\n".join(lines), flush=True)  # before the gateway's logs, even when redirected to a file
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -149,6 +165,7 @@ def main(argv: list[str] | None = None) -> None:
     settings = load_settings(args.agents, args.state_dir)
     if args.min_uptime_minutes is not None:
         settings = replace(settings, min_uptime_minutes=args.min_uptime_minutes)
+    print_logins(settings)
     asyncio.run(serve(settings, DRIVERS[args.provider](mode=args.mode), host=args.host))
 
 

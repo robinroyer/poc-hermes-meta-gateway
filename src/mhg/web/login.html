@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Connexion — meta gateway</title>
+<link rel="stylesheet" href="/static/style.css">
+</head><body>
+<header class="topbar">
+ <div class="brand">Meta gateway <span>· POC Hermes</span></div>
+</header>
+<main class="login-layout">
+ <section class="card">
+  <div class="card-head"><h2>Connexion</h2><span class="hint">mots de passe affichés au démarrage du gateway</span></div>
+  <form id="login" class="login-form">
+   <input id="user" placeholder="Utilisateur" aria-label="Utilisateur" autocomplete="username" required>
+   <input id="password" type="password" placeholder="Mot de passe" aria-label="Mot de passe" autocomplete="current-password" required>
+   <button>Se connecter</button>
+  </form>
+  <p id="err" class="feedback error"></p>
+ </section>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+$("login").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  $("err").textContent = "";
+  const resp = await fetch("/api/login", {method: "POST", headers: {"Content-Type": "application/json"},
+                                          body: JSON.stringify({user: $("user").value, password: $("password").value})});
+  if (!resp.ok) { $("err").textContent = (await resp.json()).error; return; }
+  location.href = (await resp.json()).home;
+});
+</script></body></html>

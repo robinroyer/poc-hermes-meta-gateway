@@ -10,6 +10,7 @@ from mhg.machines.fake import FakeDriver
 from mhg.registry import Registry, State
 from mhg.relay import RelayHub
 from mhg.transcripts import Transcripts
+from tests.unit.conftest import as_user, signed_in_as
 
 
 @pytest.fixture
@@ -21,15 +22,14 @@ async def env(aiohttp_client, agent_configs):
     transcripts = Transcripts()
     relay = RelayHub(registry, lifecycle, transcripts, secret_for=lambda _: None)
     channel = ChannelService(registry, relay, transcripts)
-    app = web.Application()
+    app = web.Application(middlewares=[signed_in_as("alice")])
     channel.add_routes(app)
     return registry, driver, await aiohttp_client(app)
 
 
 async def test_owner_message_is_buffered_and_wakes_only_its_agent(env):
     registry, driver, client = env
-    resp = await client.post("/api/channel/messages",
-                             json={"bot_id": "bot-a", "user_id": "alice", "text": "salut"})
+    resp = await client.post("/api/channel/messages", json={"bot_id": "bot-a", "text": "salut"})
     assert resp.status == 202
     await asyncio.sleep(0.05)  # let the wake task run
     agent = registry.get("agent-a")
@@ -39,14 +39,14 @@ async def test_owner_message_is_buffered_and_wakes_only_its_agent(env):
         "user_id": "alice", "user_name": "alice", "message_id": agent.buffer[0].event["message_id"],
     }
     assert driver.calls == [("resume", "agent-a")]
-    transcript = await (await client.get("/api/channel/transcript?bot_id=bot-a&user_id=alice")).json()
+    transcript = await (await client.get("/api/channel/transcript?bot_id=bot-a")).json()
     assert [m["text"] for m in transcript["messages"]] == ["salut"]
 
 
 async def test_non_owner_is_refused_without_waking(env):
     registry, driver, client = env
-    resp = await client.post("/api/channel/messages",
-                             json={"bot_id": "bot-a", "user_id": "bob", "text": "intrus"})
+    resp = await client.post("/api/channel/messages", headers=as_user("bob"),
+                             json={"bot_id": "bot-a", "user_id": "alice", "text": "intrus"})
     assert resp.status == 403
     assert (await resp.json())["error"] == "bob n'est pas autorisé à parler à bot-a"
     assert driver.calls == [] and registry.get("agent-a").buffer == []
@@ -58,7 +58,7 @@ async def test_non_owner_is_refused_without_waking(env):
 async def test_unknown_bot_and_bad_body(env):
     _, _, client = env
     assert (await client.post("/api/channel/messages",
-                              json={"bot_id": "bot-z", "user_id": "x", "text": "t"})).status == 404
+                              json={"bot_id": "bot-z", "text": "t"})).status == 404
     assert (await client.post("/api/channel/messages", json={"bot_id": "bot-a"})).status == 400
 
 
@@ -66,13 +66,10 @@ async def test_input_validation(env):
     _, _, client = env
     # Non-string bot_id
     assert (await client.post("/api/channel/messages",
-                              json={"bot_id": 123, "user_id": "alice", "text": "t"})).status == 400
-    # Non-string user_id
-    assert (await client.post("/api/channel/messages",
-                              json={"bot_id": "bot-a", "user_id": 123, "text": "t"})).status == 400
+                              json={"bot_id": 123, "text": "t"})).status == 400
     # Non-string text
     assert (await client.post("/api/channel/messages",
-                              json={"bot_id": "bot-a", "user_id": "alice", "text": 123})).status == 400
+                              json={"bot_id": "bot-a", "text": 123})).status == 400
     # Non-dict body (array)
     assert (await client.post("/api/channel/messages", json=[])).status == 400
     # Non-dict body (string)
@@ -81,15 +78,13 @@ async def test_input_validation(env):
     resp = await client.post("/api/channel/messages", data=b"not json",
                              headers={"Content-Type": "application/json"})
     assert resp.status == 400
-    # Missing transcript params
-    assert (await client.get("/api/channel/transcript?bot_id=bot-a")).status == 400
-    assert (await client.get("/api/channel/transcript?user_id=alice")).status == 400
+    # Missing transcript bot
     assert (await client.get("/api/channel/transcript")).status == 400
 
 
 async def test_post_without_json_content_type_is_refused(env):
     registry, driver, client = env
-    body = b'{"bot_id": "bot-a", "user_id": "alice", "text": "forged"}'
+    body = b'{"bot_id": "bot-a", "text": "forged"}'
     for content_type in ("text/plain", "application/x-www-form-urlencoded"):
         resp = await client.post("/api/channel/messages", data=body,
                                  headers={"Content-Type": content_type})
@@ -105,22 +100,37 @@ async def test_agent_status_tells_which_agent_is_behind_a_bot_without_waking_it(
     assert await resp.json() == {"agent_id": "agent-a", "owner": "alice", "state": "suspended",
                                  "buffered": 0}
     await client.post("/api/channel/messages", headers={"Content-Type": "application/json"},
-                      json={"bot_id": "bot-a", "user_id": "alice", "text": "salut"})
+                      json={"bot_id": "bot-a", "text": "salut"})
     status = await (await client.get("/api/channel/agent?bot_id=bot-a")).json()
     assert status["buffered"] == 1 and status["state"] == "starting"
     calls_before = list(driver.calls)
-    await client.get("/api/channel/agent?bot_id=bot-b")
+    await client.get("/api/channel/agent?bot_id=bot-b", headers=as_user("bob"))
     assert driver.calls == calls_before  # reading the status never wakes anyone
     assert not any(e.kind == "channel.rejected" for e in registry.events)
     assert (await client.get("/api/channel/agent?bot_id=bot-z")).status == 404
     assert (await client.get("/api/channel/agent")).status == 400
 
 
-async def test_bot_directory_lists_each_bot_with_its_owner(env):
+async def test_bot_directory_only_lists_the_signed_in_users_bots(env):
     _, _, client = env
     resp = await client.get("/api/channel/bots")
     assert resp.status == 200
-    assert await resp.json() == {"bots": [
-        {"bot_id": "bot-a", "owner": "alice", "agent_id": "agent-a"},
-        {"bot_id": "bot-b", "owner": "bob", "agent_id": "agent-b"},
-    ]}
+    assert await resp.json() == {"user": "alice", "bots": [{"bot_id": "bot-a", "agent_id": "agent-a"}]}
+    assert await (await client.get("/api/channel/bots", headers=as_user("carol"))).json() == {
+        "user": "carol", "bots": []}
+
+
+async def test_a_user_cannot_read_another_users_conversation(env):
+    registry, _, client = env
+    await client.post("/api/channel/messages", json={"bot_id": "bot-a", "text": "secret d'alice"})
+    for query in ("bot_id=bot-a", "bot_id=bot-a&user_id=alice"):
+        resp = await client.get(f"/api/channel/transcript?{query}", headers=as_user("bob"))
+        assert resp.status == 403
+    assert registry.events[-1].detail == "bob is not the owner of bot-a (transcript)"
+    own = await (await client.get("/api/channel/transcript?bot_id=bot-b", headers=as_user("bob"))).json()
+    assert own == {"messages": []}
+
+
+async def test_only_the_owner_sees_the_status_of_its_agent(env):
+    _, _, client = env
+    assert (await client.get("/api/channel/agent?bot_id=bot-a", headers=as_user("bob"))).status == 403

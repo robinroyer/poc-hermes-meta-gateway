@@ -1,4 +1,5 @@
-"""Stub messaging channel: one bot per agent, only the bot's owner may talk to it."""
+"""Stub messaging channel: one bot per agent, only the bot's owner may talk to it or read its
+conversation. The user is the signed-in one (see auth.py), never a field of the request."""
 
 from __future__ import annotations
 
@@ -6,6 +7,7 @@ from pathlib import Path
 
 from aiohttp import web
 
+from mhg.auth import USER
 from mhg.http_guards import json_error, read_json_object, string_fields
 from mhg.registry import AgentRuntime, Registry
 from mhg.relay import RelayHub
@@ -60,29 +62,32 @@ class ChannelService:
         return web.FileResponse(PAGE)
 
     async def _post(self, request: web.Request) -> web.Response:
-        bot_id, user_id, text = string_fields(await read_json_object(request), "bot_id", "user_id", "text")
+        bot_id, text = string_fields(await read_json_object(request), "bot_id", "text")
+        user_id = request[USER]
         agent = authorize_owner(self._registry, bot_id, user_id, "message")
         message = self._transcripts.append(bot_id, user_id, "user", text)
         await self._relay.deliver(agent, message_event(message.id, user_id, text))
         return web.json_response({"message_id": message.id, "agent_state": str(agent.state)}, status=202)
 
-    async def _bots(self, _: web.Request) -> web.Response:
-        bots = [{"bot_id": a.config.bot_id, "owner": a.config.owner, "agent_id": a.id}
-                for a in self._registry.all()]
-        return web.json_response({"bots": bots})
+    async def _bots(self, request: web.Request) -> web.Response:
+        """The signed-in user's own bots."""
+        user_id = request[USER]
+        bots = [{"bot_id": a.config.bot_id, "agent_id": a.id}
+                for a in self._registry.all() if a.config.owner == user_id]
+        return web.json_response({"user": user_id, "bots": bots})
 
     async def _agent_status(self, request: web.Request) -> web.Response:
         """Which agent answers this bot and whether it is awake — read-only, never wakes it."""
-        if "bot_id" not in request.query:
-            return web.json_response({"error": "missing bot_id"}, status=400)
-        agent = self._registry.by_bot(request.query["bot_id"])
-        if agent is None:
-            raise json_error(web.HTTPNotFound, f"unknown bot {request.query['bot_id']}")
+        agent = self._owned_bot(request, "status")
         return web.json_response({"agent_id": agent.id, "owner": agent.config.owner,
                                   "state": str(agent.state), "buffered": len(agent.buffer)})
 
     async def _transcript(self, request: web.Request) -> web.Response:
-        if "bot_id" not in request.query or "user_id" not in request.query:
-            return web.json_response({"error": "missing bot_id or user_id"}, status=400)
-        messages = self._transcripts.get(request.query["bot_id"], request.query["user_id"])
+        agent = self._owned_bot(request, "transcript")
+        messages = self._transcripts.get(agent.config.bot_id, request[USER])
         return web.json_response({"messages": [vars(m) for m in messages]})
+
+    def _owned_bot(self, request: web.Request, action: str) -> AgentRuntime:
+        if "bot_id" not in request.query:
+            raise json_error(web.HTTPBadRequest, "missing bot_id")
+        return authorize_owner(self._registry, request.query["bot_id"], request[USER], action)

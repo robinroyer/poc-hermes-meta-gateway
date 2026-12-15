@@ -1,4 +1,4 @@
-"""Owner-only cron management from the channel UI.
+"""Owner-only cron management from the channel UI, for the signed-in user.
 
 Listing reads the gateway's catalogue and never wakes the agent; adding or deleting goes
 through the agent's own Hermes jobs API, so the agent is woken first."""
@@ -13,6 +13,7 @@ from typing import TypeVar
 import aiohttp
 from aiohttp import web
 
+from mhg.auth import USER
 from mhg.channel import authorize_owner
 from mhg.chronos import ChronosNas, cron_view
 from mhg.hermes_jobs import HermesJobsClient, HermesJobsError
@@ -42,15 +43,16 @@ class ChannelCrons:
         app.router.add_delete("/api/channel/crons/{job_id}", self._delete)
 
     async def _list(self, request: web.Request) -> web.Response:
-        agent, _ = self._owned_agent(request.query, "cron.list")
+        agent = self._owned_agent(request, "cron.list")
         return web.json_response({"crons": [cron_view(job) for job in self._chronos.armed_for(agent.id)]})
 
     async def _add(self, request: web.Request) -> web.Response:
         body = await read_json_object(request)
-        fields = string_fields(body, "bot_id", "user_id", "name", "schedule", "prompt")
+        fields = string_fields(body, "bot_id", "name", "schedule", "prompt")
         if not all(fields):
             raise json_error(web.HTTPBadRequest, "fields must not be empty")
-        bot_id, user_id, name, schedule, prompt = fields
+        bot_id, name, schedule, prompt = fields
+        user_id = request[USER]
         agent = authorize_owner(self._registry, bot_id, user_id, "cron.add")
         jobs = self._require_jobs()
         meta = await self._with_running_agent(agent, "cron add", lambda: jobs.create(
@@ -61,7 +63,7 @@ class ChannelCrons:
         return web.json_response({"cron": self._view_of(agent, meta)}, status=201)
 
     async def _delete(self, request: web.Request) -> web.Response:
-        agent, user_id = self._owned_agent(request.query, "cron.delete")
+        agent = self._owned_agent(request, "cron.delete")
         require_json_content_type(request)
         job_id = request.match_info["job_id"]
         if not JOB_ID.fullmatch(job_id):
@@ -71,13 +73,13 @@ class ChannelCrons:
             raise json_error(web.HTTPNotFound, f"unknown cron {job_id}")
         await self._with_running_agent(agent, "cron delete", lambda: jobs.delete(agent, job_id))
         self._chronos.forget(agent.id, job_id)
-        self._registry.log(agent.id, "channel.cron.delete", f"{user_id} deleted {job_id}")
+        self._registry.log(agent.id, "channel.cron.delete", f"{request[USER]} deleted {job_id}")
         return web.json_response({"deleted": job_id})
 
-    def _owned_agent(self, query, action: str) -> tuple[AgentRuntime, str]:
-        if "bot_id" not in query or "user_id" not in query:
-            raise json_error(web.HTTPBadRequest, "missing bot_id or user_id")
-        return authorize_owner(self._registry, query["bot_id"], query["user_id"], action), query["user_id"]
+    def _owned_agent(self, request: web.Request, action: str) -> AgentRuntime:
+        if "bot_id" not in request.query:
+            raise json_error(web.HTTPBadRequest, "missing bot_id")
+        return authorize_owner(self._registry, request.query["bot_id"], request[USER], action)
 
     def _require_jobs(self) -> HermesJobsClient:
         if self._jobs is None:

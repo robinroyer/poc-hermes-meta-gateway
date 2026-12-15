@@ -5,4 +5,5 @@ agents:
 gateway:
   http_port: 18080
   https_port: 18443
+  ui_port: 18090   # channel and admin (sign-in required); the agents only reach http/https
   min_uptime_minutes: 10   # a powered-on machine is never suspended sooner

@@ -5,7 +5,7 @@
 </head><body>
 <header class="topbar">
  <div class="brand">Meta gateway <span>· POC Hermes</span></div>
- <nav class="nav"><a href="/channel">Canal</a><a href="/admin" aria-current="page">Admin</a></nav>
+ <nav class="nav"><a href="/admin" aria-current="page">Admin</a><button id="logout" class="link">Déconnexion</button></nav>
 </header>
 <main>
  <section class="card">
@@ -47,6 +47,16 @@ const cell = (v) => v == null ? "—" : esc(v);
 const when = (iso) => iso ? new Date(iso).toLocaleString([], {day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit"}) : "—";
 const lastFire = (c) => c.last_fire_at ? `${when(c.last_fire_at)} (${cell(c.last_status)})` : "—";
 $("category").addEventListener("change", renderEvents);
+// Every call runs in the admin's session; an expired one sends back to the sign-in.
+async function api(url, init) {
+  const resp = await fetch(url, init);
+  if (resp.status === 401) location.href = "/login";
+  return resp;
+}
+$("logout").onclick = async () => {
+  await fetch("/api/logout", {method: "POST", headers: {"Content-Type": "application/json"}});
+  location.href = "/login";
+};
 const uiPending = new Set();  // agents whose web UI is being opened (waking first)
 async function openUi(id) {
   // Open the tab inside the click so the browser does not block it, then point it at the UI.
@@ -55,7 +65,7 @@ async function openUi(id) {
   $("agentsMsg").textContent = "";
   refresh();
   try {
-    const resp = await fetch(`/api/admin/agents/${encodeURIComponent(id)}/ui`,
+    const resp = await api(`/api/admin/agents/${encodeURIComponent(id)}/ui`,
                              {method: "POST", headers: {"Content-Type": "application/json"}});
     const data = await resp.json().catch(() => ({error: `HTTP ${resp.status}`}));
     if (resp.ok && tab) tab.location = data.url;
@@ -72,14 +82,14 @@ $("agents").addEventListener("click", async (e) => {
   if (ui) return openUi(ui);
   const id = e.target.getAttribute("data-id");
   if (!id) return;
-  await fetch(`/api/admin/agents/${encodeURIComponent(id)}/wake`, {method: "POST", headers: {"Content-Type": "application/json"}});
+  await api(`/api/admin/agents/${encodeURIComponent(id)}/wake`, {method: "POST", headers: {"Content-Type": "application/json"}});
   refresh();
 });
 const uiButton = (a) => !a.dashboard_url ? "" : uiPending.has(a.id)
   ? `<button class="ghost" disabled>réveil…</button>`
   : `<button data-ui="${esc(a.id)}">interface</button>`;
 async function refresh() {
-  const {agents, crons, events} = await (await fetch("/api/admin/state")).json();
+  const {agents, crons, events} = await (await api("/api/admin/state")).json();
   $("agents").innerHTML = agents.map(a => `<tr>
     <td><b>${esc(a.id)}</b></td><td class="mono">${esc(a.bot_id)}</td><td>${esc(a.owner)}</td>
     <td><span class="pill s-${esc(a.state)}">${esc(a.state)}</span></td><td class="mono dim">${esc(a.machine)}</td>
