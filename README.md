@@ -28,6 +28,8 @@ otherwise hold themselves — the channel connections and the cron timers. This 
 
 Machines are Docker containers here (`docker pause`/`unpause`), behind a small
 `MachineDriver` interface so another infrastructure (VMs, Fly, Proxmox…) can be plugged in.
+A second provider runs each agent in its own lightweight VM with
+[Kata Containers](https://katacontainers.io/) (see [Kata Containers provider](#kata-containers-provider)).
 
 ## What is tested
 
@@ -75,6 +77,7 @@ anything but the cron catalogue, multi-instance gateways, and production-grade s
    │            Hermes' jobs API (/api/jobs)                        │
    │ lifecycle  per-agent state machine, https /sleep and /wake     │
    │ machines   MachineDriver ← DockerDriver (pause|stop mode)      │
+   │                          ← KataDriver (same, in Kata VMs)      │
    └───────────────┬────────────────────────────────────────────────┘
         host network (containers reach the gateway via host.docker.internal → 127.0.0.1)
    ┌──────────┬──────────┬──────────┬──────────┐
@@ -128,6 +131,8 @@ uses it.
   (~1 GB); with `--llm fake` it builds the fake LLM image (`mhg-fake-llm`) instead.
 - Free ports: 18080, 18443 (gateway), 18000 (LLM), 18641-18643 (Hermes API servers),
   19641-19643 (Hermes web UIs).
+- Only for the Kata provider: Kata Containers and KVM (see
+  [Kata Containers provider](#kata-containers-provider)).
 
 ## Run
 
@@ -243,12 +248,79 @@ wakes them with `docker start`. Hermes then reboots on every wake (about 10 s; i
 cron jobs survive on the bind mount) instead of resuming in well under a second, but it is
 not subject to the re-dial hold described in the wiring notes.
 
+## Kata Containers provider
+
+`--provider kata` runs each Hermes agent in a Kata VM: Docker still manages the container, but
+the Kata runtime (`io.containerd.kata.v2`) boots it in its own QEMU VM with its own guest
+kernel. The gateway logic is unchanged.
+
+```sh
+uv run mhg --provider kata                                   # terminal 1
+uv run python scripts/fleet.py up --provider kata            # terminal 2
+```
+
+Use the same `--provider` on both commands. `KataDriver` (`src/mhg/machines/kata.py`) suspends
+and resumes the same way as `DockerDriver`, but it refuses to drive a container that does not
+run on the Kata runtime, so a plain container can never pass for a VM.
+- `--mode pause` (default): `docker pause` freezes the agent's processes inside the VM. The VM
+  keeps its RAM, and the guest clock keeps running, so Hermes' re-dial hold expires during the
+  pause as it does with Docker.
+- `--mode stop`: `docker stop` shuts the VM down, and `docker start` boots a new one.
+
+### Host setup
+
+Verified with Kata 4.4.0 (static release unpacked in `/opt/kata`), QEMU and the default
+configuration (1 vCPU, 2 GB per VM, virtio-fs), on Ubuntu 24.04 with Docker 29. Docker has to
+find the shim on its daemon's PATH:
+
+```sh
+sudo ln -s /opt/kata/bin/containerd-shim-kata-v2 /usr/local/bin/
+docker run --rm --runtime io.containerd.kata.v2 busybox uname -r   # a guest kernel, not the host's
+```
+
+No `daemon.json` change or Docker restart is needed. The user needs access to `/dev/kvm`.
+
+### Networking: the hostlink
+
+A Kata VM cannot share the host network, which is how the Docker provider avoids the host
+firewall. With `--provider kata`, `fleet.py`:
+- puts the agents on their own bridge network, `mhg-kata`;
+- publishes each agent's API server and web UI on the host loopback (`127.0.0.1:<api_port>`,
+  `127.0.0.1:<dashboard_port>`). Hermes binds them on `0.0.0.0` inside the VM. The gateway URLs
+  (`callback_url`, admin "interface" button) are unchanged;
+- starts the **hostlink** (`scripts/hostlink.py`, in `python:3.12-slim`), which carries the
+  gateway ports (18080, 18443) and the LLM port (18000) from the bridge to the host loopback.
+  UFW drops bridge→host traffic, so the hostlink has two halves that meet on unix sockets in
+  `.mhg/hostlink/`: `mhg-hostlink` listens on the bridge, and `mhg-hostlink-host` runs on the
+  host network and connects to `127.0.0.1`. `host.docker.internal` is pinned to the bridge half,
+  so the agents' URLs and the TLS certificate do not change (TLS goes through it end to end).
+
+Hermes' LLM URL is now `http://host.docker.internal:18000/v1` for both providers. With Docker,
+that name already resolves to `127.0.0.1`.
+
+### Web UI sign-in
+
+Hermes requires a sign-in on any non-loopback bind, so under Kata each agent's web UI uses
+Hermes' basic-auth provider. The username is the agent id, and the password is derived from
+the master key (purpose `dashboard`). `fleet.py up --provider kata` prints both. The admin's
+"interface" button opens the Hermes login page; sign in there once per agent.
+
+### Measured on this host (fake LLM)
+
+- VM boot: about 3 s for a bare `busybox`. Hermes connects to the relay about 20 s after
+  `fleet.py up`.
+- Wake after a 65 s pause, message to reply: 0.73 s with one agent. In the e2e suite (three VMs):
+  wake → relay handshake 0.11 s, message → reply 2.42 s.
+- `MHG_PROVIDER=kata uv run pytest -m e2e -s -v`: all 6 scenarios pass in about 13 min.
+
 ## Tests
 
 ```sh
 uv run pytest                  # unit suite: no Docker, fake driver and scripted fake Hermes
 uv run pytest -m docker        # Docker driver test: needs a local Docker daemon
+uv run pytest -m kata          # Kata driver test: pause/stop a real Kata VM
 uv run pytest -m e2e -s -v     # end-to-end against the 3 real containers (~12 min)
+MHG_PROVIDER=kata uv run pytest -m e2e -s -v   # the same scenarios with the agents in Kata VMs
 ```
 
 The e2e suite starts the gateway (`python -m mhg.app`, log in `.mhg/e2e-gateway.log`) and
@@ -293,7 +365,10 @@ and after the run. Scenarios, in order:
   dashboard and control it. Accepted for this POC; Hermes' basic-auth provider
   (`HERMES_DASHBOARD_BASIC_AUTH_USERNAME`/`_PASSWORD`) would close it.
 - **Hermes runs on the host network** (see below), so agents share the host's network
-  namespace and need unique fixed ports.
+  namespace and need unique fixed ports. With `--provider kata` they do not: each VM only reaches
+  the gateway and the LLM ports through the hostlink. They still share the `mhg-kata` bridge,
+  though, so an agent can reach another one's API server (it needs that agent's key) and web UI
+  (it needs that agent's login).
 - **Wake shortly after a pause is slow.** An agent woken less than about 60 s after it was
   paused waits for the rest of Hermes' re-dial hold (see below). `--mode stop` avoids it.
 - The wake token appears in the gateway's access log (sleep URL query string).

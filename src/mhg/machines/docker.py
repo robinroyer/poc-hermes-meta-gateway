@@ -46,9 +46,12 @@ class DockerDriver:
 
         return await asyncio.to_thread(read)
 
+    def _container(self, agent_id: str):
+        return self._client.containers.get(container_name(agent_id))
+
     async def _run(self, agent_id: str, operation) -> None:
         def call() -> None:
-            operation(self._client.containers.get(container_name(agent_id)))
+            operation(self._container(agent_id))
 
         try:
             await asyncio.to_thread(call)

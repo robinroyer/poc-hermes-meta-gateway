@@ -1,4 +1,5 @@
-"""Start/stop the POC fleet: an LLM (real llama.cpp or fake) + one Hermes container per agent."""
+"""Start/stop the POC fleet: an LLM (real llama.cpp or fake) + one Hermes container per agent,
+either a plain Docker container or one running in a Kata VM (--provider kata)."""
 
 from __future__ import annotations
 
@@ -13,8 +14,9 @@ from string import Template
 import docker
 from docker.errors import NotFound
 
-from mhg.config import API, NOUS, RELAY, WAKE, AgentConfig, Settings, load_settings
+from mhg.config import API, DASHBOARD, NOUS, RELAY, WAKE, AgentConfig, Settings, load_settings
 from mhg.machines.docker import container_name
+from mhg.machines.kata import KATA_RUNTIME
 from mhg.tls import ensure_tls
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -38,6 +40,14 @@ CA_BUNDLE_IN_CONTAINER = "/opt/mhg/ca-bundle.pem"
 # gateway, while loopback is always allowed. host.docker.internal is pinned to loopback
 # so URLs and the TLS certificate stay the same.
 LOOPBACK = "127.0.0.1"
+# Kata VMs cannot share the host network. They sit on their own bridge, publish their ports on
+# the host loopback, and reach the host through the hostlink (scripts/hostlink.py), to which
+# host.docker.internal is pinned instead.
+ANY_ADDRESS = "0.0.0.0"
+KATA_NETWORK = "mhg-kata"
+HOSTLINK_IMAGE = "python:3.12-slim"
+HOSTLINK_SCRIPT = ROOT / "scripts" / "hostlink.py"
+HOSTLINK_NAMES = {"host": "mhg-hostlink-host", "bridge": "mhg-hostlink"}
 
 
 def model_name(llm: str, agent: AgentConfig) -> str:
@@ -50,7 +60,7 @@ def render_home(settings: Settings, agent: AgentConfig, idle_minutes: float, mod
     home.mkdir(parents=True, exist_ok=True)
     values = {
         "agent_id": agent.id, "api_port": agent.api_port, "idle_minutes": idle_minutes, "model": model,
-        "llm_url": f"http://{LOOPBACK}:{LLM_PORT}/v1",
+        "llm_url": f"http://{settings.public_host}:{LLM_PORT}/v1",
         "portal_url": settings.portal_url, "nous_token": settings.secret(agent.id, NOUS),
     }
     for name in ("config.yaml", "auth.json"):
@@ -59,7 +69,7 @@ def render_home(settings: Settings, agent: AgentConfig, idle_minutes: float, mod
     return home
 
 
-def agent_env(settings: Settings, agent: AgentConfig) -> dict[str, str]:
+def agent_env(settings: Settings, agent: AgentConfig, bind: str = LOOPBACK) -> dict[str, str]:
     https = f"https://{settings.public_host}:{settings.https_port}"
     wake_token = settings.secret(agent.id, WAKE)
     return {
@@ -74,24 +84,55 @@ def agent_env(settings: Settings, agent: AgentConfig) -> dict[str, str]:
         "GATEWAY_RELAY_SLEEP_URL": f"{https}/sleep/{agent.id}?token={wake_token}",
         "GATEWAY_RELAY_WAKE_URL": f"{https}/wake/{agent.id}?token={wake_token}",
         "API_SERVER_KEY": settings.secret(agent.id, API),
-        "API_SERVER_HOST": LOOPBACK,
+        "API_SERVER_HOST": bind,
         "API_SERVER_PORT": str(agent.api_port),
         "SSL_CERT_FILE": CA_BUNDLE_IN_CONTAINER,
         # Hermes drops to its own user; remap it to ours so the bind-mounted home stays ours.
         "HERMES_UID": str(os.getuid()),
         "HERMES_GID": str(os.getgid()),
-        **dashboard_env(agent),
+        **dashboard_env(settings, agent, bind),
     }
 
 
-def dashboard_env(agent: AgentConfig) -> dict[str, str]:
-    """Hermes' web UI, loopback-only: Hermes requires no sign-in on a loopback bind."""
+def dashboard_env(settings: Settings, agent: AgentConfig, bind: str) -> dict[str, str]:
+    """Hermes' web UI. Hermes requires no sign-in on a loopback bind, and one on any other."""
     if agent.dashboard_port is None:
         return {}
-    return {
+    env = {
         "HERMES_DASHBOARD": "1",
-        "HERMES_DASHBOARD_HOST": LOOPBACK,
+        "HERMES_DASHBOARD_HOST": bind,
         "HERMES_DASHBOARD_PORT": str(agent.dashboard_port),
+    }
+    if bind != LOOPBACK:
+        env["HERMES_DASHBOARD_BASIC_AUTH_USERNAME"] = agent.id
+        env["HERMES_DASHBOARD_BASIC_AUTH_PASSWORD"] = settings.secret(agent.id, DASHBOARD)
+    return env
+
+
+def host_network_placement(settings: Settings) -> dict:
+    return {"network_mode": "host", "extra_hosts": {settings.public_host: LOOPBACK}}
+
+
+def kata_placement(settings: Settings, agent: AgentConfig, hostlink_ip: str) -> dict:
+    ports = [port for port in (agent.api_port, agent.dashboard_port) if port is not None]
+    return {
+        "runtime": KATA_RUNTIME,
+        "network": KATA_NETWORK,
+        "extra_hosts": {settings.public_host: hostlink_ip},
+        "ports": {f"{port}/tcp": (LOOPBACK, port) for port in ports},
+    }
+
+
+def hostlink_run_args(settings: Settings, side: str) -> dict:
+    ports = [settings.http_port, settings.https_port, LLM_PORT]
+    links = settings.state_dir / "hostlink"
+    return {
+        "image": HOSTLINK_IMAGE,
+        "command": ["python", "/hostlink.py", side, "/links", *map(str, ports)],
+        "user": f"{os.getuid()}:{os.getgid()}",  # the sockets stay ours, so down can delete them
+        "volumes": {str(HOSTLINK_SCRIPT): {"bind": "/hostlink.py", "mode": "ro"},
+                    str(links.resolve()): {"bind": "/links", "mode": "rw"}},
+        **({"network_mode": "host"} if side == "host" else {"network": KATA_NETWORK}),
     }
 
 
@@ -142,22 +183,36 @@ def _start_real_llm(client, settings: Settings) -> None:
                           detach=True, **args)
 
 
-def _start_agent(client, settings: Settings, agent: AgentConfig, idle_minutes: float,
-                 ca_bundle: Path, llm: str) -> None:
-    home = render_home(settings, agent, idle_minutes, model_name(llm, agent))
+def _start_hostlink(client, settings: Settings) -> str:
+    """Start both halves of the hostlink; return the address the Kata VMs reach the host at."""
+    (settings.state_dir / "hostlink").mkdir(parents=True, exist_ok=True)
+    try:
+        client.networks.get(KATA_NETWORK)
+    except NotFound:
+        client.networks.create(KATA_NETWORK, driver="bridge")
+    for side, name in HOSTLINK_NAMES.items():
+        _remove(client, name)
+        args = hostlink_run_args(settings, side)
+        container = client.containers.run(args.pop("image"), args.pop("command"), name=name,
+                                          detach=True, **args)
+    container.reload()  # the bridge half, the last one started
+    return container.attrs["NetworkSettings"]["Networks"][KATA_NETWORK]["IPAddress"]
+
+
+def _start_agent(client, agent: AgentConfig, home: Path, ca_bundle: Path, environment: dict,
+                 placement: dict) -> None:
     name = container_name(agent.id)
     _remove(client, name)
     client.containers.run(
-        HERMES_IMAGE, ["gateway", "run"], name=name, detach=True,
-        network_mode="host", environment=agent_env(settings, agent),
-        extra_hosts={settings.public_host: LOOPBACK},
+        HERMES_IMAGE, ["gateway", "run"], name=name, detach=True, environment=environment,
         volumes={str(home.resolve()): {"bind": "/opt/data", "mode": "rw"},
                  str(ca_bundle.resolve()): {"bind": CA_BUNDLE_IN_CONTAINER, "mode": "ro"}},
+        **placement,
     )
     print(f"started {name}")
 
 
-def up(settings: Settings, idle_minutes: float, only: str | None, llm: str) -> None:
+def up(settings: Settings, idle_minutes: float, only: str | None, llm: str, provider: str) -> None:
     client = docker.from_env()
     tls = ensure_tls(settings.state_dir)
     for name in (REAL_LLM_NAME, FAKE_LLM_NAME):  # one LLM at a time on LLM_PORT
@@ -166,16 +221,36 @@ def up(settings: Settings, idle_minutes: float, only: str | None, llm: str) -> N
         _start_real_llm(client, settings)
     else:
         _start_fake_llm(client)
+    hostlink_ip = _start_hostlink(client, settings) if provider == "kata" else None
     for agent in settings.agents:
-        if not only or agent.id == only:
-            _start_agent(client, settings, agent, idle_minutes, tls.ca_bundle, llm)
+        if only and agent.id != only:
+            continue
+        home = render_home(settings, agent, idle_minutes, model_name(llm, agent))
+        if hostlink_ip:
+            environment = agent_env(settings, agent, bind=ANY_ADDRESS)
+            placement = kata_placement(settings, agent, hostlink_ip)
+        else:
+            environment, placement = agent_env(settings, agent), host_network_placement(settings)
+        _start_agent(client, agent, home, tls.ca_bundle, environment, placement)
+        if hostlink_ip and agent.dashboard_port is not None:
+            print(f"  web UI login: {agent.id} / {settings.secret(agent.id, DASHBOARD)}")
+
+
+def _remove_network(client, name: str) -> None:
+    try:
+        client.networks.get(name).remove()
+    except NotFound:
+        pass
 
 
 def down(settings: Settings) -> None:
     client = docker.from_env()
-    for name in [REAL_LLM_NAME, FAKE_LLM_NAME, *(container_name(a.id) for a in settings.agents)]:
+    for name in [REAL_LLM_NAME, FAKE_LLM_NAME, *HOSTLINK_NAMES.values(),
+                 *(container_name(a.id) for a in settings.agents)]:
         _remove(client, name)
+    _remove_network(client, KATA_NETWORK)
     shutil.rmtree(settings.state_dir / "agents", ignore_errors=True)
+    shutil.rmtree(settings.state_dir / "hostlink", ignore_errors=True)
     settings.chronos_store.unlink(missing_ok=True)  # it lists the jobs of the homes just removed
 
 
@@ -188,10 +263,12 @@ def main() -> None:
     parser.add_argument("--only", help="start a single agent")
     parser.add_argument("--llm", choices=["real", "fake"], default="real",
                         help="real: Qwen2.5 0.5B on llama.cpp (CPU); fake: deterministic echo for tests")
+    parser.add_argument("--provider", choices=["docker", "kata"], default="docker",
+                        help="docker: containers on the host network; kata: each one in a Kata VM")
     args = parser.parse_args()
     settings = load_settings(args.agents, args.state_dir)
     if args.command == "up":
-        up(settings, args.idle_minutes, args.only, args.llm)
+        up(settings, args.idle_minutes, args.only, args.llm, args.provider)
     else:
         down(settings)
 

@@ -1,11 +1,13 @@
 """End-to-end: 3 real Hermes containers behind the meta gateway. Slow (~12 min).
 
 Black-box: starts the gateway (`python -m mhg.app`) and the fleet, then drives the HTTP APIs
-only. The scenarios run in order and share one fleet."""
+only. The scenarios run in order and share one fleet. MHG_PROVIDER=kata runs the agents in
+Kata VMs instead of plain containers."""
 
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import time
@@ -23,6 +25,7 @@ pytestmark = pytest.mark.e2e
 ROOT = Path(__file__).resolve().parents[2]
 STATE_DIR = ROOT / ".mhg"
 GATEWAY_LOG = STATE_DIR / "e2e-gateway.log"
+PROVIDER = os.environ.get("MHG_PROVIDER", "docker")
 # A wake less than ~60 s after a pause still waits for the rest of Hermes' relay re-dial
 # hold (README, "Scale-to-zero and docker pause"). Latency scenarios let it expire first.
 REDIAL_HOLD_S = 60
@@ -124,7 +127,8 @@ def stop_gateway(gateway: subprocess.Popen) -> None:
 def start_gateway(log) -> subprocess.Popen:
     if gateway_answers():
         pytest.fail(f"something already answers on {api_base()}; stop it first")
-    gateway = subprocess.Popen([sys.executable, "-m", "mhg.app", "--min-uptime-minutes", "0"], cwd=ROOT,
+    gateway = subprocess.Popen([sys.executable, "-m", "mhg.app", "--min-uptime-minutes", "0",
+                                "--provider", PROVIDER], cwd=ROOT,
                                stdout=log, stderr=subprocess.STDOUT)
     deadline = time.time() + 30
     while not gateway_answers():
@@ -143,8 +147,8 @@ def fleet():
         gateway = None
         try:
             gateway = start_gateway(log)
-            subprocess.run([sys.executable, "scripts/fleet.py", "up", "--idle-minutes", "0.5", "--llm", "fake"],
-                           cwd=ROOT, check=True)
+            subprocess.run([sys.executable, "scripts/fleet.py", "up", "--idle-minutes", "0.5", "--llm", "fake",
+                            "--provider", PROVIDER], cwd=ROOT, check=True)
             yield
         finally:
             subprocess.run([sys.executable, "scripts/fleet.py", "down"], cwd=ROOT, check=False)
