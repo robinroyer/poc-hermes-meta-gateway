@@ -38,7 +38,7 @@ WEB_DIR = Path(__file__).parent / "web"
 # resume; waiting a little longer lets the hold expire while the container is paused.
 HERMES_REDIAL_SETTLE_S = 2.0
 
-# Hermes runs on the host network and reaches the gateway over loopback.
+# The agents reach the gateway through the hostlink, which connects over loopback.
 DEFAULT_HOST = "127.0.0.1"
 
 DRIVERS = {"docker": DockerDriver, "kata": KataDriver, "gvisor": GvisorDriver}

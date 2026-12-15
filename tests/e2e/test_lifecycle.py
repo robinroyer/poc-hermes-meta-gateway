@@ -16,10 +16,12 @@ from datetime import datetime
 from functools import cache
 from pathlib import Path
 
+import docker
 import pytest
 
 from mhg.auth import ADMIN
 from mhg.config import load_settings
+from mhg.machines.docker import container_name
 from mhg.ui_client import UiSession
 
 pytestmark = pytest.mark.e2e
@@ -167,6 +169,32 @@ def test_1b_the_agents_port_serves_no_human_route(fleet):
         with pytest.raises(urllib.error.HTTPError) as refused:
             urllib.request.urlopen(f"http://localhost:{settings().http_port}{path}", timeout=5)
         assert refused.value.code == 404
+
+
+def can_connect_from(agent_id: str, host: str, port: int) -> bool:
+    """Whether a TCP connection from inside the agent's machine succeeds."""
+    probe = f"import socket; socket.create_connection(({host!r}, {port}), timeout=3).close()"
+    result = subprocess.run(["docker", "exec", container_name(agent_id), "python3", "-c", probe],
+                            capture_output=True, check=False)
+    return result.returncode == 0
+
+
+def own_network(agent_id: str) -> dict:
+    networks = docker.from_env().containers.get(container_name(agent_id)).attrs["NetworkSettings"]["Networks"]
+    return networks[f"mhg-net-{agent_id}"]
+
+
+def test_1c_an_agent_reaches_the_gateway_but_no_other_agent(fleet):
+    s = settings()
+    agent_b = next(a for a in s.agents if a.id == "agent-b")
+    assert can_connect_from("agent-a", s.public_host, s.http_port)
+    assert can_connect_from("agent-a", s.public_host, s.https_port)
+    assert not can_connect_from("agent-a", s.public_host, s.ui_port)  # the hostlink never carries it
+    assert can_connect_from("agent-b", "localhost", agent_b.api_port)  # the probe itself works
+    for port in (agent_b.api_port, agent_b.dashboard_port):
+        assert not can_connect_from("agent-a", own_network("agent-b")["IPAddress"], port)
+    # no way around the hostlink: the gateway only listens on the host loopback
+    assert not can_connect_from("agent-a", own_network("agent-a")["Gateway"], s.http_port)
 
 
 def test_2_idle_agents_suspend_themselves(fleet):

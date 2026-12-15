@@ -38,16 +38,15 @@ CONTEXT_TOKENS = 65536  # per request (llama.cpp slot)
 NATIVE_CONTEXT_TOKENS = 32768
 PARALLEL_REQUESTS = 2  # a reply and a side call (or two agents) without waiting on each other
 CA_BUNDLE_IN_CONTAINER = "/opt/mhg/ca-bundle.pem"
-# Hermes runs on the host network: the host firewall drops bridge->host traffic to the
-# gateway, while loopback is always allowed. host.docker.internal is pinned to loopback
-# so URLs and the TLS certificate stay the same.
+# Every agent, whatever its runtime, sits alone on its own bridge network, so no agent can
+# reach another one. It publishes its ports on the host loopback and reaches the host only
+# through the hostlink (scripts/hostlink.py), which carries the gateway's agent ports and the
+# LLM port, never the UI port. host.docker.internal is pinned to the hostlink, so URLs and the
+# TLS certificate stay the same. (The host firewall drops bridge->host traffic anyway.)
 LOOPBACK = "127.0.0.1"
-# Sandboxed agents (Kata VMs, gVisor) do not share the host network. They sit on their own
-# bridge, publish their ports on the host loopback, and reach the host through the hostlink
-# (scripts/hostlink.py), to which host.docker.internal is pinned instead.
-SANDBOX_RUNTIMES = {"kata": KATA_RUNTIME, "gvisor": GVISOR_RUNTIME}
+AGENT_RUNTIMES = {"docker": None, "kata": KATA_RUNTIME, "gvisor": GVISOR_RUNTIME}  # None: Docker's
 ANY_ADDRESS = "0.0.0.0"
-SANDBOX_NETWORK = "mhg-sandbox"
+AGENT_NETWORK_PREFIX = "mhg-net-"
 HOSTLINK_IMAGE = "python:3.12-slim"
 HOSTLINK_SCRIPT = ROOT / "scripts" / "hostlink.py"
 HOSTLINK_NAMES = {"host": "mhg-hostlink-host", "bridge": "mhg-hostlink"}
@@ -72,7 +71,11 @@ def render_home(settings: Settings, agent: AgentConfig, idle_minutes: float, mod
     return home
 
 
-def agent_env(settings: Settings, agent: AgentConfig, bind: str = LOOPBACK) -> dict[str, str]:
+def agent_network(agent: AgentConfig) -> str:
+    return f"{AGENT_NETWORK_PREFIX}{agent.id}"
+
+
+def agent_env(settings: Settings, agent: AgentConfig) -> dict[str, str]:
     https = f"https://{settings.public_host}:{settings.https_port}"
     wake_token = settings.secret(agent.id, WAKE)
     return {
@@ -87,46 +90,42 @@ def agent_env(settings: Settings, agent: AgentConfig, bind: str = LOOPBACK) -> d
         "GATEWAY_RELAY_SLEEP_URL": f"{https}/sleep/{agent.id}?token={wake_token}",
         "GATEWAY_RELAY_WAKE_URL": f"{https}/wake/{agent.id}?token={wake_token}",
         "API_SERVER_KEY": settings.secret(agent.id, API),
-        "API_SERVER_HOST": bind,
+        "API_SERVER_HOST": ANY_ADDRESS,  # inside the agent's own network; published on loopback
         "API_SERVER_PORT": str(agent.api_port),
         "SSL_CERT_FILE": CA_BUNDLE_IN_CONTAINER,
         # Hermes drops to its own user; remap it to ours so the bind-mounted home stays ours.
         "HERMES_UID": str(os.getuid()),
         "HERMES_GID": str(os.getgid()),
-        **dashboard_env(settings, agent, bind),
+        **dashboard_env(settings, agent),
     }
 
 
-def dashboard_env(settings: Settings, agent: AgentConfig, bind: str) -> dict[str, str]:
-    """Hermes' web UI. Hermes requires no sign-in on a loopback bind, and one on any other."""
+def dashboard_env(settings: Settings, agent: AgentConfig) -> dict[str, str]:
+    """Hermes' web UI, behind Hermes' basic-auth sign-in (Hermes requires one off loopback)."""
     if agent.dashboard_port is None:
         return {}
-    env = {
+    return {
         "HERMES_DASHBOARD": "1",
-        "HERMES_DASHBOARD_HOST": bind,
+        "HERMES_DASHBOARD_HOST": ANY_ADDRESS,
         "HERMES_DASHBOARD_PORT": str(agent.dashboard_port),
+        "HERMES_DASHBOARD_BASIC_AUTH_USERNAME": agent.id,
+        "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD": settings.secret(agent.id, DASHBOARD),
     }
-    if bind != LOOPBACK:
-        env["HERMES_DASHBOARD_BASIC_AUTH_USERNAME"] = agent.id
-        env["HERMES_DASHBOARD_BASIC_AUTH_PASSWORD"] = settings.secret(agent.id, DASHBOARD)
-    return env
 
 
-def host_network_placement(settings: Settings) -> dict:
-    return {"network_mode": "host", "extra_hosts": {settings.public_host: LOOPBACK}}
-
-
-def sandbox_placement(settings: Settings, agent: AgentConfig, hostlink_ip: str, runtime: str) -> dict:
+def agent_placement(settings: Settings, agent: AgentConfig, hostlink_ip: str, runtime: str | None) -> dict:
     ports = [port for port in (agent.api_port, agent.dashboard_port) if port is not None]
     return {
-        "runtime": runtime,
-        "network": SANDBOX_NETWORK,
+        **({"runtime": runtime} if runtime else {}),
+        "network": agent_network(agent),
         "extra_hosts": {settings.public_host: hostlink_ip},
         "ports": {f"{port}/tcp": (LOOPBACK, port) for port in ports},
     }
 
 
 def hostlink_run_args(settings: Settings, side: str) -> dict:
+    """The host half runs on the host network; the bridge half starts on the first agent's
+    network and joins the others afterwards (see _start_hostlink)."""
     ports = [settings.http_port, settings.https_port, LLM_PORT]
     links = settings.state_dir / "hostlink"
     return {
@@ -135,7 +134,7 @@ def hostlink_run_args(settings: Settings, side: str) -> dict:
         "user": f"{os.getuid()}:{os.getgid()}",  # the sockets stay ours, so down can delete them
         "volumes": {str(HOSTLINK_SCRIPT): {"bind": "/hostlink.py", "mode": "ro"},
                     str(links.resolve()): {"bind": "/links", "mode": "rw"}},
-        **({"network_mode": "host"} if side == "host" else {"network": SANDBOX_NETWORK}),
+        **({"network_mode": "host"} if side == "host" else {"network": agent_network(settings.agents[0])}),
     }
 
 
@@ -161,7 +160,8 @@ def real_llm_run_args(models_dir: Path) -> dict:
                     "--rope-scaling", "yarn",
                     "--rope-scale", str(CONTEXT_TOKENS // NATIVE_CONTEXT_TOKENS),
                     "--yarn-orig-ctx", str(NATIVE_CONTEXT_TOKENS),
-                    "--jinja", "-t", str(threads), "--alias", REAL_MODEL],
+                    "--jinja", "-t", str(threads), "--alias", REAL_MODEL,
+                    "--no-slots"],  # /slots would show any agent the prompts of the others
         "ports": {"8000/tcp": (LOOPBACK, LLM_PORT)},
         "volumes": {str(models_dir.resolve()): {"bind": "/models", "mode": "ro"}},
     }
@@ -186,20 +186,28 @@ def _start_real_llm(client, settings: Settings) -> None:
                           detach=True, **args)
 
 
-def _start_hostlink(client, settings: Settings) -> str:
-    """Start both halves of the hostlink; return the address sandboxed agents reach the host at."""
-    (settings.state_dir / "hostlink").mkdir(parents=True, exist_ok=True)
+def _ensure_network(client, name: str):
     try:
-        client.networks.get(SANDBOX_NETWORK)
+        return client.networks.get(name)
     except NotFound:
-        client.networks.create(SANDBOX_NETWORK, driver="bridge")
+        return client.networks.create(name, driver="bridge")
+
+
+def _start_hostlink(client, settings: Settings) -> dict[str, str]:
+    """Start both halves of the hostlink, the bridge half on every agent's network; return the
+    address each agent reaches the host at, by agent id."""
+    (settings.state_dir / "hostlink").mkdir(parents=True, exist_ok=True)
+    networks = {agent.id: _ensure_network(client, agent_network(agent)) for agent in settings.agents}
     for side, name in HOSTLINK_NAMES.items():
         _remove(client, name)
         args = hostlink_run_args(settings, side)
         container = client.containers.run(args.pop("image"), args.pop("command"), name=name,
                                           detach=True, **args)
-    container.reload()  # the bridge half, the last one started
-    return container.attrs["NetworkSettings"]["Networks"][SANDBOX_NETWORK]["IPAddress"]
+    for network in list(networks.values())[1:]:  # the bridge half, the last one started
+        network.connect(container)
+    container.reload()
+    attached = container.attrs["NetworkSettings"]["Networks"]
+    return {agent_id: attached[network.name]["IPAddress"] for agent_id, network in networks.items()}
 
 
 def _start_agent(client, agent: AgentConfig, home: Path, ca_bundle: Path, environment: dict,
@@ -224,19 +232,14 @@ def up(settings: Settings, idle_minutes: float, only: str | None, llm: str, prov
         _start_real_llm(client, settings)
     else:
         _start_fake_llm(client)
-    runtime = SANDBOX_RUNTIMES.get(provider)
-    hostlink_ip = _start_hostlink(client, settings) if runtime else None
+    hostlink_ips = _start_hostlink(client, settings)
     for agent in settings.agents:
         if only and agent.id != only:
             continue
         home = render_home(settings, agent, idle_minutes, model_name(llm, agent))
-        if hostlink_ip:
-            environment = agent_env(settings, agent, bind=ANY_ADDRESS)
-            placement = sandbox_placement(settings, agent, hostlink_ip, runtime)
-        else:
-            environment, placement = agent_env(settings, agent), host_network_placement(settings)
-        _start_agent(client, agent, home, tls.ca_bundle, environment, placement)
-        if hostlink_ip and agent.dashboard_port is not None:
+        placement = agent_placement(settings, agent, hostlink_ips[agent.id], AGENT_RUNTIMES[provider])
+        _start_agent(client, agent, home, tls.ca_bundle, agent_env(settings, agent), placement)
+        if agent.dashboard_port is not None:
             print(f"  web UI login: {agent.id} / {settings.secret(agent.id, DASHBOARD)}")
 
 
@@ -252,7 +255,8 @@ def down(settings: Settings) -> None:
     for name in [REAL_LLM_NAME, FAKE_LLM_NAME, *HOSTLINK_NAMES.values(),
                  *(container_name(a.id) for a in settings.agents)]:
         _remove(client, name)
-    _remove_network(client, SANDBOX_NETWORK)
+    for agent in settings.agents:
+        _remove_network(client, agent_network(agent))
     shutil.rmtree(settings.state_dir / "agents", ignore_errors=True)
     shutil.rmtree(settings.state_dir / "hostlink", ignore_errors=True)
     settings.chronos_store.unlink(missing_ok=True)  # it lists the jobs of the homes just removed
@@ -267,8 +271,8 @@ def main() -> None:
     parser.add_argument("--only", help="start a single agent")
     parser.add_argument("--llm", choices=["real", "fake"], default="real",
                         help="real: Qwen2.5 0.5B on llama.cpp (CPU); fake: deterministic echo for tests")
-    parser.add_argument("--provider", choices=["docker", *SANDBOX_RUNTIMES], default="docker",
-                        help="docker: containers on the host network; kata: each one in a Kata VM; "
+    parser.add_argument("--provider", choices=list(AGENT_RUNTIMES), default="docker",
+                        help="docker: plain containers; kata: each one in a Kata VM; "
                              "gvisor: each one in a gVisor sandbox")
     args = parser.parse_args()
     settings = load_settings(args.agents, args.state_dir)
