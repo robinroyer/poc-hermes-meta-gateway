@@ -21,5 +21,5 @@ async def test_refuses_a_container_that_is_not_in_a_gvisor_sandbox():
     assert container.calls == []
 
 
-def test_gvisor_uses_the_runsc_containerd_shim():
-    assert GVISOR_RUNTIME == "io.containerd.runsc.v1"
+def test_gvisor_uses_the_runtime_runsc_install_registers():
+    assert GVISOR_RUNTIME == "runsc"

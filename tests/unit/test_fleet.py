@@ -88,7 +88,7 @@ def test_off_loopback_the_dashboard_signs_in_with_a_per_agent_password(tmp_path)
 
 
 @pytest.mark.parametrize("provider, runtime", [("kata", "io.containerd.kata.v2"),
-                                               ("gvisor", "io.containerd.runsc.v1")])
+                                               ("gvisor", "runsc")])
 def test_a_sandboxed_agent_runs_on_its_runtime_publishes_its_ports_on_loopback_and_reaches_the_host_via_the_hostlink(
         tmp_path, provider, runtime):
     agent = AgentConfig("agent-a", "bot-a", "alice", 18641, dashboard_port=19641)

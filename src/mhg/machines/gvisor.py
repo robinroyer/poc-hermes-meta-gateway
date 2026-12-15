@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from mhg.machines.sandboxed import SandboxedDriver
 
-GVISOR_RUNTIME = "io.containerd.runsc.v1"
+GVISOR_RUNTIME = "runsc"  # registered by `runsc install` (see README)
 
 
 class GvisorDriver(SandboxedDriver):

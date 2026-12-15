@@ -32,7 +32,7 @@ addopts = "-m 'not e2e and not docker and not kata and not gvisor'"
 markers = [
   "docker: needs a local Docker daemon",
   "kata: needs Docker with the Kata runtime (containerd-shim-kata-v2 on dockerd's PATH)",
-  "gvisor: needs Docker with the gVisor runtime (containerd-shim-runsc-v1 on dockerd's PATH)",
+  "gvisor: needs Docker with the gVisor runtime registered as runsc (runsc install)",
   "e2e: full scenario against real Hermes containers (slow)",
 ]
 
