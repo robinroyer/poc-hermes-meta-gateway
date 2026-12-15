@@ -6,14 +6,14 @@
 <header class="topbar">
  <div class="brand">Meta gateway <span>· POC Hermes</span></div>
  <div id="agentStatus" class="agent-status" aria-live="polite"></div>
- <nav class="nav"><a href="/channel" aria-current="page">Canal</a><a href="/admin">Admin</a></nav>
+ <nav class="nav"><a href="/channel" aria-current="page">Canal</a><button id="logout" class="link">Déconnexion</button></nav>
 </header>
 <main class="channel-layout">
  <section class="card">
   <div class="card-head">
    <h2>Conversation</h2>
    <div class="who">
-    <select id="user" aria-label="Utilisateur"></select>
+    <span id="user" class="mono" aria-label="Utilisateur connecté"></span>
     <span class="arrow">→</span>
     <select id="bot" aria-label="Bot"></select>
    </div>
@@ -37,7 +37,14 @@
 <script>
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
-const selection = () => `${$("bot").value}|${$("user").value}`;
+const selection = () => $("bot").value;
+let currentUser = "";
+// Every call runs in the signed-in user's session; an expired one sends back to the sign-in.
+async function api(url, init) {
+  const resp = await fetch(url, init);
+  if (resp.status === 401) location.href = "/login";
+  return resp;
+}
 // What the user can expect from the agent behind the selected bot, in plain words.
 const STATE_HINTS = {
   running: "éveillé",
@@ -50,7 +57,7 @@ const STATE_HINTS = {
 async function refreshAgentStatus() {
   const bot = $("bot").value;
   try {
-    const resp = await fetch(`/api/channel/agent?${new URLSearchParams({bot_id: bot})}`);
+    const resp = await api(`/api/channel/agent?${new URLSearchParams({bot_id: bot})}`);
     const a = await resp.json();
     if (bot !== $("bot").value) return;
     const waiting = a.buffered ? ` · ${a.buffered} message${a.buffered > 1 ? "s" : ""} en attente` : "";
@@ -62,16 +69,16 @@ async function refreshAgentStatus() {
 }
 async function refresh() {
   const asked = selection();
-  const q = new URLSearchParams({bot_id: $("bot").value, user_id: $("user").value});
+  const q = new URLSearchParams({bot_id: $("bot").value});
   try {
-    const resp = await fetch(`/api/channel/transcript?${q}`);
+    const resp = await api(`/api/channel/transcript?${q}`);
     const data = await resp.json();
     if (asked !== selection()) return;
     const {messages} = data;
     const chat = $("chat");
     const atBottom = chat.scrollHeight - chat.scrollTop - chat.clientHeight < 40;
     chat.innerHTML = messages.map(m =>
-      `<div class="msg ${esc(m.sender)}"><div class="from">${esc(m.sender === "user" ? $("user").value : $("bot").value)}</div>` +
+      `<div class="msg ${esc(m.sender)}"><div class="from">${esc(m.sender === "user" ? currentUser : $("bot").value)}</div>` +
       `<div class="bubble">${esc(m.text)}</div></div>`).join("") ||
       `<p class="hint">Aucun message pour l'instant.</p>`;
     if (atBottom) chat.scrollTop = chat.scrollHeight;
@@ -82,9 +89,9 @@ async function refresh() {
 }
 $("f").onsubmit = async (e) => {
   e.preventDefault();
-  const body = {bot_id: $("bot").value, user_id: $("user").value, text: $("text").value};
+  const body = {bot_id: $("bot").value, text: $("text").value};
   try {
-    const resp = await fetch("/api/channel/messages", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
+    const resp = await api("/api/channel/messages", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
     const data = await resp.json();
     $("err").textContent = resp.ok ? `envoyé (agent ${data.agent_state})` : `refusé : ${data.error}`;
     $("err").classList.toggle("error", !resp.ok);
@@ -102,14 +109,14 @@ const lastFire = (c) => c.last_fire_at ? `${when(c.last_fire_at)} (${cell(c.last
 async function bodyOf(resp) {
   try { return await resp.json(); } catch (e) { return {error: `HTTP ${resp.status} ${resp.statusText}`}; }
 }
-const cronQuery = () => new URLSearchParams({bot_id: $("bot").value, user_id: $("user").value});
+const cronQuery = () => new URLSearchParams({bot_id: $("bot").value});
 let cronPending = false;
 let cronsRefusedFor = null;  // selection the owner check refused: stop polling it
 async function refreshCrons() {
   const asked = selection();
   if (asked === cronsRefusedFor) return;
   try {
-    const resp = await fetch(`/api/channel/crons?${cronQuery()}`);
+    const resp = await api(`/api/channel/crons?${cronQuery()}`);
     const data = await bodyOf(resp);
     if (asked !== selection()) return;
     if (!resp.ok) {
@@ -147,34 +154,39 @@ async function changeCrons(request, done) {
 }
 $("cronForm").addEventListener("submit", (e) => {
   e.preventDefault();
-  const body = {bot_id: $("bot").value, user_id: $("user").value, name: $("cronName").value,
+  const body = {bot_id: $("bot").value, name: $("cronName").value,
                 schedule: $("cronSchedule").value, prompt: $("cronPrompt").value};
   changeCrons(
-    () => fetch("/api/channel/crons", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)}),
+    () => api("/api/channel/crons", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)}),
     () => $("cronForm").reset());
 });
 $("crons").addEventListener("click", (e) => {
   const job = e.target.getAttribute("data-job");
   if (!job) return;
-  changeCrons(() => fetch(`/api/channel/crons/${encodeURIComponent(job)}?${cronQuery()}`,
+  changeCrons(() => api(`/api/channel/crons/${encodeURIComponent(job)}?${cronQuery()}`,
                           {method: "DELETE", headers: {"Content-Type": "application/json"}}), () => {});
 });
-// Users and bots come from agents.yaml; the bot list only offers the selected user's own bots.
-let directory = [];
+// The bot list only offers the signed-in user's own bots (agents.yaml).
 const option = (value) => `<option value="${esc(value)}">${esc(value)}</option>`;
-function fillBots() {
-  $("bot").innerHTML = directory.filter(b => b.owner === $("user").value).map(b => option(b.bot_id)).join("");
-}
 function selectionChanged() {
   cronsRefusedFor = null;
   refresh(); refreshCrons(); refreshAgentStatus();
 }
-$("user").onchange = () => { fillBots(); selectionChanged(); };
 $("bot").onchange = selectionChanged;
+$("logout").onclick = async () => {
+  await fetch("/api/logout", {method: "POST", headers: {"Content-Type": "application/json"}});
+  location.href = "/login";
+};
 async function start() {
-  directory = (await (await fetch("/api/channel/bots")).json()).bots;
-  $("user").innerHTML = [...new Set(directory.map(b => b.owner))].map(option).join("");
-  fillBots();
+  const {user, bots} = await (await api("/api/channel/bots")).json();
+  currentUser = user;
+  $("user").textContent = user;
+  $("bot").innerHTML = bots.map(b => option(b.bot_id)).join("");
+  if (!bots.length) {
+    $("chat").innerHTML = `<p class="hint">Aucun bot pour ${esc(user)}.</p>`;
+    $("f").hidden = $("cronForm").hidden = true;
+    return;
+  }
   selectionChanged();
   setInterval(refresh, 1000);
   setInterval(refreshAgentStatus, 1000);

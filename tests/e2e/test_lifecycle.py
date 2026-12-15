@@ -6,7 +6,6 @@ Kata VMs instead of plain containers."""
 
 from __future__ import annotations
 
-import json
 import os
 import subprocess
 import sys
@@ -19,7 +18,9 @@ from pathlib import Path
 
 import pytest
 
+from mhg.auth import ADMIN
 from mhg.config import load_settings
+from mhg.ui_client import UiSession
 
 pytestmark = pytest.mark.e2e
 ROOT = Path(__file__).resolve().parents[2]
@@ -36,8 +37,8 @@ def settings():
     return load_settings(ROOT / "agents.yaml", STATE_DIR)
 
 
-def api_base() -> str:
-    return f"http://localhost:{settings().http_port}"
+def ui_base() -> str:
+    return f"http://localhost:{settings().ui_port}"
 
 
 def forget_cron_catalogue() -> None:
@@ -46,15 +47,14 @@ def forget_cron_catalogue() -> None:
     settings().chronos_store.unlink(missing_ok=True)
 
 
-def call(method: str, path: str, body: dict | None = None) -> tuple[int, dict]:
-    data = json.dumps(body).encode() if body is not None else None
-    request = urllib.request.Request(api_base() + path, data=data, method=method,
-                                     headers={"Content-Type": "application/json"})
-    try:
-        with urllib.request.urlopen(request, timeout=10) as response:
-            return response.status, json.loads(response.read())
-    except urllib.error.HTTPError as error:
-        return error.code, json.loads(error.read())
+@cache
+def session(user: str) -> UiSession:
+    return UiSession.signed_in(settings(), user)
+
+
+def call(method: str, path: str, body: dict | None = None, user: str = ADMIN) -> tuple[int, dict]:
+    """A UI API call in the signed-in session of `user` (the admin by default)."""
+    return session(user).call(method, path, body)
 
 
 def agents() -> dict[str, dict]:
@@ -87,12 +87,11 @@ def let_redial_hold_expire(agent_id: str) -> float:
 
 
 def send(bot_id: str, user_id: str, text: str) -> int:
-    return call("POST", "/api/channel/messages",
-                {"bot_id": bot_id, "user_id": user_id, "text": text})[0]
+    return call("POST", "/api/channel/messages", {"bot_id": bot_id, "text": text}, user=user_id)[0]
 
 
 def chat(bot_id: str, user_id: str) -> list[dict]:
-    return call("GET", f"/api/channel/transcript?bot_id={bot_id}&user_id={user_id}")[1]["messages"]
+    return call("GET", f"/api/channel/transcript?bot_id={bot_id}", user=user_id)[1]["messages"]
 
 
 def replies(bot_id: str, user_id: str) -> list[dict]:
@@ -110,7 +109,8 @@ def wait_until(predicate, timeout_s: float, what: str):
 
 def gateway_answers() -> bool:
     try:
-        return call("GET", "/api/admin/state")[0] == 200
+        urllib.request.urlopen(ui_base() + "/login", timeout=5).close()
+        return True
     except (urllib.error.URLError, ConnectionError):
         return False
 
@@ -126,7 +126,7 @@ def stop_gateway(gateway: subprocess.Popen) -> None:
 
 def start_gateway(log) -> subprocess.Popen:
     if gateway_answers():
-        pytest.fail(f"something already answers on {api_base()}; stop it first")
+        pytest.fail(f"something already answers on {ui_base()}; stop it first")
     gateway = subprocess.Popen([sys.executable, "-m", "mhg.app", "--min-uptime-minutes", "0",
                                 "--provider", PROVIDER], cwd=ROOT,
                                stdout=log, stderr=subprocess.STDOUT)
@@ -162,6 +162,13 @@ def test_1_all_agents_connect(fleet):
                240, "3 agents running")
 
 
+def test_1b_the_agents_port_serves_no_human_route(fleet):
+    for path in ("/api/admin/state", "/api/channel/transcript?bot_id=bot-a&user_id=alice", "/admin"):
+        with pytest.raises(urllib.error.HTTPError) as refused:
+            urllib.request.urlopen(f"http://localhost:{settings().http_port}{path}", timeout=5)
+        assert refused.value.code == 404
+
+
 def test_2_idle_agents_suspend_themselves(fleet):
     wait_until(lambda: all(a["state"] == "suspended" and a["machine"] == "suspended"
                            for a in agents().values()), 300, "3 agents suspended")
@@ -181,9 +188,9 @@ def test_3_foreign_user_is_refused_without_wake(fleet):
     agent_a = agents()["agent-a"]
     assert agent_a["state"] == "suspended" and agent_a["machine"] == "suspended"
     assert not wake_events("agent-a", since)
-    assert not replies("bot-a", "bob")
     assert [e["detail"] for e in events_since("agent-a", since, "channel.rejected")] == [
         "bob is not the owner of bot-a (message)"]
+    assert call("GET", "/api/channel/transcript?bot_id=bot-a", user="bob")[0] == 403
 
 
 def test_4_message_wakes_only_its_agent_and_is_delivered_once(fleet):
@@ -235,17 +242,17 @@ MAX_NO_FIRE_WAIT_S = 240
 
 
 def channel_crons(user_id: str) -> tuple[int, dict]:
-    return call("GET", f"/api/channel/crons?bot_id=bot-c&user_id={user_id}")
+    return call("GET", "/api/channel/crons?bot_id=bot-c", user=user_id)
 
 
 def add_cron(user_id: str) -> tuple[int, dict]:
-    return call("POST", "/api/channel/crons", {"bot_id": "bot-c", "user_id": user_id,
-                                               "name": CRON_NAME, "schedule": "every 3m",
-                                               "prompt": CRON_PROMPT})
+    return call("POST", "/api/channel/crons", {"bot_id": "bot-c", "name": CRON_NAME,
+                                               "schedule": "every 3m", "prompt": CRON_PROMPT},
+                user=user_id)
 
 
 def delete_cron(job_id: str) -> tuple[int, dict]:
-    return call("DELETE", f"/api/channel/crons/{job_id}?bot_id=bot-c&user_id=carol")
+    return call("DELETE", f"/api/channel/crons/{job_id}?bot_id=bot-c", user="carol")
 
 
 def admin_cron(job_id: str) -> dict | None:

@@ -15,6 +15,7 @@ NOUS = "nous"  # fake Nous access token, identifies the agent on the NAS API
 WAKE = "wake"  # token in the sleep/wake URLs
 API = "api"  # Hermes API_SERVER_KEY
 DASHBOARD = "dashboard"  # Hermes web UI password, required off loopback (Kata VMs)
+LOGIN = "login"  # a human user's password for the channel and admin UI
 
 
 @dataclass(frozen=True)
@@ -32,8 +33,9 @@ class Settings:
     master_key: bytes
     state_dir: Path
     public_host: str = "host.docker.internal"
-    http_port: int = 8080
-    https_port: int = 8443
+    http_port: int = 8080  # agents: relay, Chronos NAS, JWKS
+    https_port: int = 8443  # agents: sleep/wake
+    ui_port: int = 8090  # humans: sign-in, channel, admin; never reachable from the agents' network
     min_uptime_minutes: float = 10.0  # a powered-on machine is never suspended sooner
 
     def secret(self, agent_id: str, purpose: str) -> str:
@@ -62,6 +64,7 @@ def load_settings(agents_file: Path, state_dir: Path) -> Settings:
         state_dir=state_dir,
         http_port=gateway.get("http_port", Settings.http_port),
         https_port=gateway.get("https_port", Settings.https_port),
+        ui_port=gateway.get("ui_port", Settings.ui_port),
         min_uptime_minutes=gateway.get("min_uptime_minutes", Settings.min_uptime_minutes),
     )
 

@@ -18,6 +18,8 @@ PAGE = Path(__file__).parent / "web" / "admin.html"
 
 
 def dashboard_url(agent: AgentRuntime) -> str | None:
+    """On 127.0.0.1, never on the UI's host name (auth.UI_HOST): the agent behind this web UI
+    must not receive the gateway's session cookie."""
     port = agent.config.dashboard_port
     return None if port is None else f"http://127.0.0.1:{port}/"
 
@@ -76,11 +78,7 @@ def add_admin_routes(
     async def admin_page(_: web.Request) -> web.Response:
         return web.FileResponse(PAGE)
 
-    async def redirect_to_admin(_: web.Request) -> web.Response:
-        raise web.HTTPFound("/admin")
-
     app.router.add_get("/api/admin/state", state)
     app.router.add_post("/api/admin/agents/{agent_id}/wake", wake)
     app.router.add_post("/api/admin/agents/{agent_id}/ui", open_ui)
     app.router.add_get("/admin", admin_page)
-    app.router.add_get("/", redirect_to_admin)

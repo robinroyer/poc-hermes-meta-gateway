@@ -89,8 +89,11 @@ anything but the cron catalogue, multi-instance gateways, and production-grade s
 
 Listeners (ports from the `gateway:` section of `agents.yaml`, bound to loopback; use
 `--host` to change it):
-- `http://127.0.0.1:18080`: UI pages (`/channel`, `/admin`), JSON API, relay WebSocket
-  `/relay`, Chronos NAS `/api/agent-cron/*`, JWKS.
+- `http://127.0.0.1:18080`, **for the agents**: relay WebSocket `/relay`, Chronos NAS
+  `/api/agent-cron/*`, JWKS. No human route is served there.
+- `http://localhost:18090`, **for humans**: sign-in (`/login`), UI pages (`/channel`,
+  `/admin`) and their JSON API. Every route needs a session (see [Sign-in](#sign-in)); the
+  hostlink never carries this port to the agents.
 - `https://127.0.0.1:18443`: `/sleep/{agent}` and `/wake/{agent}` only (Hermes requires an
   https sleep URL). The certificate is signed by a local CA generated under `.mhg/` on first
   run and mounted into each container as its CA bundle.
@@ -131,7 +134,7 @@ uses it.
 - The Hermes image: `docker pull nousresearch/hermes-agent:v0.23.4`.
   `scripts/fleet.py up` pulls the llama.cpp server image and downloads the model on first run
   (~1 GB); with `--llm fake` it builds the fake LLM image (`mhg-fake-llm`) instead.
-- Free ports: 18080, 18443 (gateway), 18000 (LLM), 18641-18643 (Hermes API servers),
+- Free ports: 18080, 18443, 18090 (gateway), 18000 (LLM), 18641-18643 (Hermes API servers),
   19641-19643 (Hermes web UIs).
 - Only for the Kata provider: Kata Containers and KVM (see
   [Kata Containers provider](#kata-containers-provider)).
@@ -148,12 +151,13 @@ uv run mhg                                    # terminal 1: the meta gateway
 uv run python scripts/fleet.py up             # terminal 2: LLM + 3 Hermes containers
 ```
 
-- Open `http://localhost:18080/channel` to chat as alice, bob or carol. The bot list only
-  offers the selected user's own bots, and the top bar shows that bot's agent and whether it is
-  awake, waking up or asleep. The owner can also list, add and delete the agent's crons there.
-  The owner-only check still guards the API (a non-owner call gets a 403, logged as
-  `channel.rejected`); open
-  `http://localhost:18080/admin` to watch states, buffers, all crons and categorised events
+- The gateway prints one sign-in per user at startup (`alice`, `bob`, `carol` and `admin`).
+- Open `http://localhost:18090/login` and sign in as alice, bob or carol to chat on
+  `/channel`. The bot list only offers the signed-in user's own bots, and the top bar shows
+  that bot's agent and whether it is awake, waking up or asleep. The owner can also list, add
+  and delete the agent's crons there. The owner-only check guards the API too (another user's
+  bot gives a 403, logged as `channel.rejected`). Sign in as `admin` for
+  `http://localhost:18090/admin` to watch states, buffers, all crons and categorised events
   (`channel.*`, `idle.*`, `relay.*`, `cron.*`, `state`, `wake`, `error`).
 - **Minimum uptime.** Once the gateway powers a machine on (start or resume), it refuses to
   suspend it for `gateway.min_uptime_minutes` (10 by default, in `agents.yaml`; override with
@@ -173,6 +177,26 @@ uv run python scripts/fleet.py up             # terminal 2: LLM + 3 Hermes conta
   `mhg-*` containers, the agents' homes and `.mhg/chronos.json`, which lists the jobs of
   those homes: a gateway still running would rewrite it).
 
+## Sign-in
+
+The channel and the admin are served on their own port (`gateway.ui_port`, 18090), apart from
+the port the agents use, and every route there needs a session:
+
+- Users are the bot owners of `agents.yaml` plus `admin`. Each password is derived from
+  `.mhg/master.key` (purpose `login`), so it is stable across restarts; `uv run mhg` prints them.
+- `POST /api/login` with JSON `{user, password}` sets the session cookie (12 h, signed with a
+  secret derived from the master key). `POST /api/logout` clears it, `GET /api/me` names the user.
+- Without a session, an API call gets 401 and a page redirects to `/login`. Only `admin`
+  reaches `/admin` and `/api/admin/*` (403 otherwise); `/` sends each user to their page.
+- Sessions live in the gateway's memory: signing out revokes the token, and a gateway
+  restart signs everyone out.
+- The UI only answers under the host name `localhost` (a page on `127.0.0.1:18090` redirects
+  there, an API call gets 421). Browsers scope cookies by host name but not by port, and the
+  admin opens the agents' web UIs on `127.0.0.1`, so an agent never receives a session cookie.
+- The channel acts for the signed-in user: no request carries a `user_id` any more, and a
+  user only sees and talks to their own bots, reads their own conversations and manages their
+  own crons.
+
 ## Cron management
 
 Hermes owns its jobs (its home, `hermes cron` CLI, `/api/jobs` API). The gateway keeps a
@@ -188,17 +212,18 @@ catalogue of the jobs Hermes provisioned through Chronos and adds their metadata
   gateway reads it once from the agent's `GET /api/jobs/{id}`; the agent is awake at that
   moment since it is the one provisioning. The metadata is kept when Hermes provisions the
   next occurrence after a fire. A Hermes `cancel` or a delete drops the job and its metadata.
-- **Channel endpoints.** All three are owner-only: an unknown bot gives 404, a non-owner
-  gives 403 plus a `channel.rejected` event, and nothing is woken.
-  - `GET /api/channel/crons?bot_id=&user_id=` → `{"crons": [{job_id, name, schedule, prompt,
+- **Channel endpoints.** All three act for the signed-in user and are owner-only: an
+  unknown bot gives 404, another user's bot gives 403 plus a `channel.rejected` event, and
+  nothing is woken.
+  - `GET /api/channel/crons?bot_id=` → `{"crons": [{job_id, name, schedule, prompt,
     deliver, fire_at, last_fire_at, last_status}]}`. It is served from the catalogue and
     **never wakes the agent**. Metadata fields are `null` while unknown.
-  - `POST /api/channel/crons` with JSON `{bot_id, user_id, name, schedule, prompt}` wakes the
+  - `POST /api/channel/crons` with JSON `{bot_id, name, schedule, prompt}` wakes the
     agent, waits for it to run, then creates the job through Hermes' `POST /api/jobs` with
-    `deliver: telegram:<user_id>`. Answers 201 `{"cron": ...}`. Hermes refusing the job (bad
+    `deliver: telegram:<user>`. Answers 201 `{"cron": ...}`. Hermes refusing the job (bad
     schedule, ...) gives 400 with Hermes' message, Hermes failing gives 502, and an agent
     that does not wake in time gives 504.
-  - `DELETE /api/channel/crons/{job_id}?bot_id=&user_id=` (`Content-Type: application/json`,
+  - `DELETE /api/channel/crons/{job_id}?bot_id=` (`Content-Type: application/json`,
     no body) only accepts a job of that agent's catalogue (404 otherwise). It wakes the
     agent, deletes the job in Hermes and forgets it. Answers 200 `{"deleted": job_id}`.
 - **Channel UI.** The "Crons de l'agent" table under the chat lists the selected bot's crons
@@ -407,16 +432,12 @@ and after the run. Scenarios, in order:
   The cron catalogue (`.mhg/chronos.json`) survives it, as long as the agents' homes are
   kept (no `fleet.py down`).
 - **No real platforms.** The stub channel pretends to be Telegram on the relay.
-- **The stub user identity is asserted by the UI.** Whoever calls the channel API chooses
-  `user_id`; the owner check only proves routing, not authentication.
-- **Trusted machine only.** The channel, admin and transcript APIs are unauthenticated and
-  trust any local caller. The gateway binds `127.0.0.1` by default, but the Hermes containers
-  share the host loopback (host networking), so an agent with tool access could call these
-  APIs itself: read another user's transcript, post as another user or manage their crons.
-  Cross-site requests from a browser are mitigated (the POST and DELETE endpoints of the
-  UI/API require `Content-Type: application/json`, which a cross-site page cannot send
-  without a CORS preflight), but nothing protects against a local process. Run it only on a
-  trusted machine.
+- **POC-grade sign-in.** Passwords are derived from `.mhg/master.key`, printed at startup and
+  never rotated; there is no rate limit on `/api/login`. The session cookie is `HttpOnly` and
+  `SameSite=Strict`, and the POST and DELETE endpoints require `Content-Type:
+  application/json`, so a cross-site page cannot act in a session. Any other server a user
+  opens on `localhost` (any port) would receive that cookie: do not browse agent-served pages
+  on `localhost`.
 - **Hermes web UIs have no sign-in.** They listen on `127.0.0.1` only, but since the
   containers share the host loopback, an agent with tool access could reach another agent's
   dashboard and control it. Accepted for this POC; Hermes' basic-auth provider
@@ -453,7 +474,8 @@ from the original plan, or a fact the plan could not know.
     `model.base_url` is `http://127.0.0.1:18000/v1`. No `mhg` Docker network is created.
   - Hermes' other listeners use ephemeral ports, and each web UI gets its own
     `dashboard_port`, so agents do not collide on the host.
-- Gateway ports come from `agents.yaml` (`gateway.http_port: 18080`, `https_port: 18443`);
+- Gateway ports come from `agents.yaml` (`gateway.http_port: 18080`, `https_port: 18443`,
+  `ui_port: 18090`);
   8080 is taken on this host.
 
 ### Container user

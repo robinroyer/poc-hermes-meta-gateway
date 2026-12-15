@@ -48,6 +48,16 @@ body {
 }
 .nav a:hover { color: var(--ink); background: var(--paper); }
 .nav a[aria-current="page"] { color: var(--accent); background: var(--accent-soft); }
+.nav button.link {
+  padding: .35rem .8rem;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+}
+.nav button.link:hover { color: var(--ink); background: var(--paper); filter: none; }
+.login-layout { max-width: 420px; }
+.login-form { display: grid; gap: .6rem; }
 
 main { max-width: 1180px; margin: 0 auto; padding: 1.75rem 2rem 3rem; }
 

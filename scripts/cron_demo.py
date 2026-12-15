@@ -5,31 +5,24 @@ The job asks the agent to greet its owner and delivers the result to the owner's
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import subprocess
 import time
-import urllib.request
 from pathlib import Path
 
+from mhg.auth import ADMIN
 from mhg.config import AgentConfig, load_settings
 from mhg.machines.docker import container_name
+from mhg.ui_client import UiSession
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def _call(api: str, method: str, path: str) -> dict:
-    request = urllib.request.Request(api + path, method=method,
-                                     headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(request, timeout=10) as response:
-        return json.loads(response.read())
-
-
-def wake_and_wait_running(api: str, agent_id: str, timeout_s: float = 180) -> None:
-    _call(api, "POST", f"/api/admin/agents/{agent_id}/wake")
+def wake_and_wait_running(admin: UiSession, agent_id: str, timeout_s: float = 180) -> None:
+    admin.call("POST", f"/api/admin/agents/{agent_id}/wake", {})
     deadline = time.time() + timeout_s
     while time.time() < deadline:
-        agents = {a["id"]: a for a in _call(api, "GET", "/api/admin/state")["agents"]}
+        agents = {a["id"]: a for a in admin.call("GET", "/api/admin/state")[1]["agents"]}
         if agents[agent_id]["state"] == "running":
             return
         time.sleep(1)
@@ -55,7 +48,7 @@ def main() -> None:
     agent = next((a for a in settings.agents if a.id == args.agent_id), None)
     if agent is None:
         parser.error(f"unknown agent {args.agent_id}")
-    wake_and_wait_running(f"http://localhost:{settings.http_port}", agent.id)
+    wake_and_wait_running(UiSession.signed_in(settings, ADMIN), agent.id)
     subprocess.run(cron_create_command(agent, args.schedule), check=True)
 
 
