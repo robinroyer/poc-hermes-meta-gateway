@@ -171,12 +171,24 @@ def test_1b_the_agents_port_serves_no_human_route(fleet):
         assert refused.value.code == 404
 
 
+PROBE = """
+import socket, sys
+try:
+    socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=1).close()
+    print("connected")
+except OSError:
+    print("unreachable")
+"""
+
+
 def can_connect_from(agent_id: str, host: str, port: int) -> bool:
-    """Whether a TCP connection from inside the agent's machine succeeds."""
-    probe = f"import socket; socket.create_connection(({host!r}, {port}), timeout=3).close()"
-    result = subprocess.run(["docker", "exec", container_name(agent_id), "python3", "-c", probe],
-                            capture_output=True, check=False)
-    return result.returncode == 0
+    """Whether a TCP connection from inside the agent's machine succeeds. Fails the test when
+    the probe itself does not run (a paused agent, say), so a refusal is never assumed."""
+    result = subprocess.run(["docker", "exec", container_name(agent_id), "python3", "-c", PROBE,
+                             host, str(port)], capture_output=True, text=True, check=False)
+    outcome = result.stdout.strip()
+    assert outcome in ("connected", "unreachable"), f"probe did not run in {agent_id}: {result.stderr}"
+    return outcome == "connected"
 
 
 def own_network(agent_id: str) -> dict:
@@ -184,16 +196,24 @@ def own_network(agent_id: str) -> dict:
     return networks[f"mhg-net-{agent_id}"]
 
 
+def wake_and_wait_running(*agent_ids: str) -> None:
+    for agent_id in agent_ids:
+        call("POST", f"/api/admin/agents/{agent_id}/wake", {})
+    wait_until(lambda: all(agents()[a]["state"] == "running" for a in agent_ids), 120, f"{agent_ids} running")
+
+
 def test_1c_an_agent_reaches_the_gateway_but_no_other_agent(fleet):
     s = settings()
     agent_b = next(a for a in s.agents if a.id == "agent-b")
+    wake_and_wait_running("agent-a", "agent-b")  # the probes run inside them: keep them unpaused
     assert can_connect_from("agent-a", s.public_host, s.http_port)
     assert can_connect_from("agent-a", s.public_host, s.https_port)
+    for port in (agent_b.api_port, agent_b.dashboard_port):  # agent-b does listen on them
+        assert can_connect_from("agent-b", "localhost", port)
     assert not can_connect_from("agent-a", s.public_host, s.ui_port)  # the hostlink never carries it
-    assert can_connect_from("agent-b", "localhost", agent_b.api_port)  # the probe itself works
     for port in (agent_b.api_port, agent_b.dashboard_port):
         assert not can_connect_from("agent-a", own_network("agent-b")["IPAddress"], port)
-    # no way around the hostlink: the gateway only listens on the host loopback
+    # no way around the hostlink: the gateway is not reachable on the host side of the bridge
     assert not can_connect_from("agent-a", own_network("agent-a")["Gateway"], s.http_port)
 
 

@@ -313,7 +313,8 @@ No `daemon.json` change or Docker restart is needed. The user needs access to `/
 
 Whatever the provider (`docker`, `kata` or `gvisor`), `fleet.py`:
 - puts each agent alone on its own bridge network, `mhg-net-<agent id>`, so no agent can reach
-  another one. No agent runs on the host network;
+  another one. No agent runs on the host network, and agents run without `NET_RAW` (no
+  hand-built packets);
 - publishes each agent's API server and web UI on the host loopback (`127.0.0.1:<api_port>`,
   `127.0.0.1:<dashboard_port>`). Hermes binds them on `0.0.0.0` inside its own network. The
   gateway URLs (`callback_url`, admin "interface" button) are unchanged;
@@ -322,7 +323,7 @@ Whatever the provider (`docker`, `kata` or `gvisor`), `fleet.py`:
   host loopback, and nothing else. UFW drops bridge→host traffic, so the hostlink has two halves
   that meet on unix sockets in `.mhg/hostlink/`: `mhg-hostlink` listens on every agent's
   network, and `mhg-hostlink-host` runs on the host network and connects to `127.0.0.1`. It is a
-  TCP relay to those fixed ports, not a router. `host.docker.internal` is pinned to the bridge
+  TCP relay to those fixed ports, not a router (`net.ipv4.ip_forward=0` in its namespace). `host.docker.internal` is pinned to the bridge
   half on each agent's network, so the agents' URLs and the TLS certificate do not change (TLS
   goes through it end to end).
 
@@ -417,6 +418,10 @@ the fleet itself, so stop any running gateway and fleet first. It always runs
 and after the run. Scenarios, in order:
 
 1. all three agents connect;
+   - 1b: the gateway's agents port serves no human route (404);
+   - 1c: from inside agent-a, the gateway's agent ports answer through the hostlink, while
+     the UI port, agent-b's API server and web UI, and the gateway through the bridge's
+     gateway address do not;
 2. all three go idle and are suspended on their own (containers paused), with
    `idle.going_idle` and an accepted `idle.sleep` each;
 3. bob writing to bot-a is refused (`channel.rejected`), and agent-a stays asleep;
@@ -532,5 +537,5 @@ from the original plan, or a fact the plan could not know.
 
 ### Noise you can ignore
 - `⚠ install out of sync (pnpm: not installed or outdated)` on every `hermes` invocation.
-- `[Api_Server] API server is network-accessible` only appears when binding `0.0.0.0`
-  (not the case any more).
+- `[Api_Server] API server is network-accessible`: each agent's API server binds `0.0.0.0`
+  inside its own network (only published on the host loopback), and it requires its key.

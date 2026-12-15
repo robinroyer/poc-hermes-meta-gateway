@@ -1,9 +1,9 @@
-"""Carries TCP from the Kata agents' bridge network to ports on the host loopback.
+"""Carries TCP from the agents' networks to a few fixed ports on the host loopback.
 
-Kata VMs cannot use the host network, and the host firewall drops bridge->host traffic. Two
-halves meet on unix sockets in a directory both containers mount:
+Each agent sits alone on its own bridge network, and the host firewall drops bridge->host
+traffic. Two halves meet on unix sockets in a directory both containers mount:
 - `host` runs on the host network: <links>/<port>.sock -> 127.0.0.1:<port>;
-- `bridge` runs on the agents' network: 0.0.0.0:<port> -> <links>/<port>.sock.
+- `bridge` runs on every agent's network: 0.0.0.0:<port> -> <links>/<port>.sock.
 
 Usage: hostlink.py host|bridge <links dir> <port>...
 """

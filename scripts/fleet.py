@@ -118,6 +118,8 @@ def agent_placement(settings: Settings, agent: AgentConfig, hostlink_ip: str, ru
     return {
         **({"runtime": runtime} if runtime else {}),
         "network": agent_network(agent),
+        # No raw packets: a hand-built frame could skip the TCP stack and Docker's port checks.
+        "cap_drop": ["NET_RAW"],
         "extra_hosts": {settings.public_host: hostlink_ip},
         "ports": {f"{port}/tcp": (LOOPBACK, port) for port in ports},
     }
@@ -134,7 +136,11 @@ def hostlink_run_args(settings: Settings, side: str) -> dict:
         "user": f"{os.getuid()}:{os.getgid()}",  # the sockets stay ours, so down can delete them
         "volumes": {str(HOSTLINK_SCRIPT): {"bind": "/hostlink.py", "mode": "ro"},
                     str(links.resolve()): {"bind": "/links", "mode": "rw"}},
-        **({"network_mode": "host"} if side == "host" else {"network": agent_network(settings.agents[0])}),
+        **({"network_mode": "host"} if side == "host" else {
+            "network": agent_network(settings.agents[0]),
+            # On every agent's network: it relays fixed ports and must never route between them.
+            "sysctls": {"net.ipv4.ip_forward": "0"},
+        }),
     }
 
 

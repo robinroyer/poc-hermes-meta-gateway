@@ -101,6 +101,7 @@ def test_an_agent_sits_alone_on_its_network_publishes_its_ports_on_loopback_and_
     assert "network_mode" not in placement  # never the host network
     assert placement == {
         "network": "mhg-net-agent-a",
+        "cap_drop": ["NET_RAW"],
         "extra_hosts": {"host.docker.internal": "172.30.0.2"},
         "ports": {"18641/tcp": ("127.0.0.1", 18641), "19641/tcp": ("127.0.0.1", 19641)},
     }
@@ -114,5 +115,6 @@ def test_the_hostlink_carries_the_gateway_agent_and_llm_ports_from_the_agents_ne
     bridge_side = fleet.hostlink_run_args(settings, "bridge")
     assert host_side["command"] == ["python", "/hostlink.py", "host", "/links", "18080", "18443", "18000"]
     assert host_side["network_mode"] == "host" and bridge_side["network"] == "mhg-net-agent-a"
+    assert bridge_side["sysctls"] == {"net.ipv4.ip_forward": "0"}  # a relay, never a router
     assert host_side["volumes"] == bridge_side["volumes"]  # both halves share the socket directory
     assert host_side["volumes"][str((tmp_path / "hostlink").resolve())] == {"bind": "/links", "mode": "rw"}
