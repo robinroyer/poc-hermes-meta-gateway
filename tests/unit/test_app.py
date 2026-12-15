@@ -5,6 +5,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import aiohttp
+import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
@@ -96,7 +97,8 @@ def test_minimum_uptime_can_be_overridden_on_the_command_line(monkeypatch, tmp_p
     assert served["settings"].min_uptime_minutes == 2
 
 
-def test_the_kata_provider_drives_kata_vms_in_the_chosen_mode(monkeypatch):
+@pytest.mark.parametrize("provider", ["kata", "gvisor"])
+def test_a_sandboxed_provider_drives_its_machines_in_the_chosen_mode(monkeypatch, provider):
     served = {}
 
     async def fake_serve(settings, driver, host):
@@ -104,9 +106,9 @@ def test_the_kata_provider_drives_kata_vms_in_the_chosen_mode(monkeypatch):
 
     monkeypatch.setattr("mhg.app.serve", fake_serve)
     monkeypatch.setattr("mhg.app.load_settings", lambda *_: None)
-    monkeypatch.setattr("mhg.app.DRIVERS", {"docker": None, "kata": lambda mode: ("kata", mode)})
-    main(["--provider", "kata", "--mode", "stop"])
-    assert served["driver"] == ("kata", "stop")
+    monkeypatch.setattr("mhg.app.DRIVERS", {"docker": None, provider: lambda mode: (provider, mode)})
+    main(["--provider", provider, "--mode", "stop"])
+    assert served["driver"] == (provider, "stop")
 
 
 def test_services_have_no_jobs_client_without_a_session_getter(tmp_path):

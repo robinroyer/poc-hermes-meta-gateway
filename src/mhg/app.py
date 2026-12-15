@@ -21,6 +21,7 @@ from mhg.hermes_jobs import HermesJobsClient
 from mhg.lifecycle import Lifecycle
 from mhg.machines.base import MachineDriver
 from mhg.machines.docker import DockerDriver
+from mhg.machines.gvisor import GvisorDriver
 from mhg.machines.kata import KataDriver
 from mhg.registry import Registry
 from mhg.relay import RelayHub
@@ -39,7 +40,7 @@ HERMES_REDIAL_SETTLE_S = 2.0
 # Hermes runs on the host network and reaches the gateway over loopback.
 DEFAULT_HOST = "127.0.0.1"
 
-DRIVERS = {"docker": DockerDriver, "kata": KataDriver}
+DRIVERS = {"docker": DockerDriver, "kata": KataDriver, "gvisor": GvisorDriver}
 
 
 @dataclass
@@ -136,7 +137,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--agents", type=Path, default=Path("agents.yaml"))
     parser.add_argument("--state-dir", type=Path, default=Path(".mhg"))
     parser.add_argument("--provider", choices=sorted(DRIVERS), default="docker",
-                        help="docker: plain containers; kata: each container in a Kata VM")
+                        help="docker: plain containers; kata: each container in a Kata VM; "
+                             "gvisor: each container in a gVisor sandbox")
     parser.add_argument("--mode", choices=["pause", "stop"], default="pause")
     parser.add_argument("--host", default=DEFAULT_HOST)
     parser.add_argument("--min-uptime-minutes", type=float,
