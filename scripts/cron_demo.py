@@ -5,8 +5,8 @@ The job asks the agent to greet its owner and delivers the result to the owner's
 from __future__ import annotations
 
 import argparse
-import os
 import json
+import os
 import subprocess
 import time
 import urllib.request
